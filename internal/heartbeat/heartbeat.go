@@ -133,7 +133,7 @@ func (s *Sender) payload(d Device) map[string]any {
 		"onvif_events_list":   []any{},
 		"cameraConnected":     "true", // only sent while Google answers
 		"hasBackChannel":      "false",
-		"continuousRecording": "true", // the camera records by itself; no manual record
+		"continuousRecording": "false", // "true" makes Hub show a permanent recording badge on the live view
 		"livePreviewHttp":     false,
 		"numberoffiles":       "0",
 		"timestamp":           time.Now().Unix(),
