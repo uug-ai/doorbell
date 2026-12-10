@@ -165,3 +165,29 @@ internal/heartbeat   agent heartbeat payload
 internal/checkpoint  forwarded events per target
 internal/config      environment
 ```
+
+## Not affiliated with Google
+
+This is not an official Google integration. Event clips are read through the
+undocumented endpoints the Google Home app uses, signed in with a Google
+master token; Google can change or block them at any time, and using them may
+not be covered by Google's terms. The master token gives access to the whole
+Google account: treat it as a password and prefer a separate Google account
+invited to the home. Live view uses Google's official Smart Device Management
+API.
+
+## Credits
+
+The Google sign-in and event clip download are a Go port of what these MIT
+licensed projects worked out:
+
+- [gpsoauth](https://github.com/simon-weber/gpsoauth), Simon Weber: master
+  token login and access tokens
+- [glocaltokens](https://github.com/leikoilja/glocaltokens), Ilja Leiko: the
+  Google Home graph request
+- [google-nest-telegram-sync](https://github.com/TamirMa/google-nest-telegram-sync),
+  TamirMa: the Nest event manifest and clip endpoints
+
+## License
+
+MIT, see [LICENSE](LICENSE).
