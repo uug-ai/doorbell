@@ -1,0 +1,227 @@
+// Package config reads the doorbell agent settings from the environment. Hub
+// and Vault settings use the Kerberos Agent's AGENT_* names, so an agent
+// configuration can be reused; the Google account is set with GOOGLE_* and
+// the agent's behaviour with DOORBELL_*.
+package config
+
+import (
+	"errors"
+	"fmt"
+	"strconv"
+	"strings"
+	"time"
+)
+
+// Cloud targets.
+const (
+	CloudLocal = "local" // keep clips on disk, upload nothing
+	CloudVault = "vault"
+	CloudHub   = "hub"
+)
+
+type Hub struct {
+	URI        string
+	PublicKey  string
+	PrivateKey string
+	Region     string
+	Site       string
+}
+
+type Vault struct {
+	URI       string
+	AccessKey string
+	SecretKey string
+	Directory string
+	Provider  string
+}
+
+// Camera maps a Google camera (by name or Nest device ID) to a Hub device.
+type Camera struct {
+	Match string // camera name (case-insensitive) or Nest device ID
+	Key   string // Hub device key
+}
+
+type Config struct {
+	// DeviceKey is the Hub device of the only camera, or the prefix of the
+	// keys of cameras DOORBELL_CAMERAS does not map.
+	DeviceKey  string
+	DeviceName string
+	Cameras    []Camera
+
+	GoogleEmail       string
+	GoogleMasterToken string
+
+	PollInterval      time.Duration
+	HeartbeatInterval time.Duration
+	// Lookback is how far back each poll lists events. Without a Nest
+	// subscription Google keeps 3 hours of event history.
+	Lookback time.Duration
+	// Backlog: on first use of a target, skip events that started earlier
+	// than this; 0 forwards everything in the lookback window.
+	Backlog time.Duration
+	// Settle: an event is forwarded once it ended this long ago (a running
+	// event keeps growing).
+	Settle time.Duration
+	// MaxClip caps the length of one clip.
+	MaxClip time.Duration
+	// HomeGraphRefresh is how often the camera list is read again.
+	HomeGraphRefresh time.Duration
+
+	DataDir           string
+	RemoveAfterUpload bool
+	TLSInsecure       bool
+
+	Cloud string // CloudLocal, CloudVault or CloudHub
+	Hub   Hub
+	Vault Vault
+
+	LogFormat string // text or json
+	LogLevel  string
+}
+
+// Load reads the configuration through getenv (os.Getenv in production).
+func Load(getenv func(string) string) (Config, error) {
+	env := func(key, fallback string) string {
+		if v := strings.TrimSpace(getenv(key)); v != "" {
+			return v
+		}
+		return fallback
+	}
+
+	c := Config{
+		DeviceKey:         env("AGENT_KEY", ""),
+		DeviceName:        env("AGENT_NAME", ""),
+		GoogleEmail:       env("GOOGLE_EMAIL", ""),
+		GoogleMasterToken: env("GOOGLE_MASTER_TOKEN", ""),
+		DataDir:           env("DOORBELL_DATA_DIR", "data"),
+		Hub: Hub{
+			URI:        env("AGENT_HUB_URI", ""),
+			PublicKey:  env("AGENT_HUB_KEY", ""),
+			PrivateKey: env("AGENT_HUB_PRIVATE_KEY", ""),
+			Region:     env("AGENT_HUB_REGION", ""),
+			Site:       env("AGENT_HUB_SITE", ""),
+		},
+		Vault: Vault{
+			URI:       env("AGENT_KERBEROSVAULT_URI", ""),
+			AccessKey: env("AGENT_KERBEROSVAULT_ACCESS_KEY", ""),
+			SecretKey: env("AGENT_KERBEROSVAULT_SECRET_KEY", ""),
+			Directory: env("AGENT_KERBEROSVAULT_DIRECTORY", ""),
+			Provider:  env("AGENT_KERBEROSVAULT_PROVIDER", ""),
+		},
+		LogFormat: env("LOG_FORMAT", "text"),
+		LogLevel:  env("LOG_LEVEL", "info"),
+	}
+
+	var errs []error
+	if c.DeviceKey == "" {
+		errs = append(errs, errors.New("AGENT_KEY is required"))
+	}
+	if c.GoogleEmail == "" {
+		errs = append(errs, errors.New("GOOGLE_EMAIL is required (the Google account of the Nest cameras)"))
+	}
+	if c.GoogleMasterToken == "" {
+		errs = append(errs, errors.New("GOOGLE_MASTER_TOKEN is required (get one with: doorbell login)"))
+	}
+
+	for _, entry := range splitList(env("DOORBELL_CAMERAS", "")) {
+		match, key, ok := strings.Cut(entry, "=")
+		match, key = strings.TrimSpace(match), strings.TrimSpace(key)
+		if !ok || match == "" || key == "" {
+			errs = append(errs, fmt.Errorf("DOORBELL_CAMERAS: %q is not <camera name or id>=<hub device key>", entry))
+			continue
+		}
+		c.Cameras = append(c.Cameras, Camera{Match: match, Key: key})
+	}
+
+	durations := []struct {
+		name     string
+		fallback string
+		dst      *time.Duration
+		positive bool
+	}{
+		{"DOORBELL_POLL_INTERVAL", "1m", &c.PollInterval, true},
+		{"DOORBELL_HEARTBEAT_INTERVAL", "10s", &c.HeartbeatInterval, true},
+		{"DOORBELL_LOOKBACK", "3h", &c.Lookback, true},
+		{"DOORBELL_BACKLOG", "3h", &c.Backlog, false},
+		{"DOORBELL_SETTLE", "30s", &c.Settle, false},
+		{"DOORBELL_MAX_CLIP", "5m", &c.MaxClip, true},
+		{"DOORBELL_HOMEGRAPH_REFRESH", "1h", &c.HomeGraphRefresh, true},
+	}
+	for _, d := range durations {
+		v, err := parseDuration(env(d.name, d.fallback))
+		if err != nil || (d.positive && v <= 0) {
+			errs = append(errs, fmt.Errorf("%s: invalid duration %q", d.name, env(d.name, d.fallback)))
+			continue
+		}
+		*d.dst = v
+	}
+	if c.PollInterval > 0 && c.Lookback > 0 && c.PollInterval >= c.Lookback {
+		errs = append(errs, errors.New("DOORBELL_POLL_INTERVAL must be shorter than DOORBELL_LOOKBACK"))
+	}
+
+	c.RemoveAfterUpload = env("AGENT_REMOVE_AFTER_UPLOAD", "true") != "false"
+	c.TLSInsecure = env("AGENT_TLS_INSECURE", "false") == "true"
+
+	switch strings.ToLower(env("AGENT_CLOUD", "")) {
+	case "", "none", "local":
+		c.Cloud = CloudLocal
+	case "kstorage", "kerberosvault", "vault":
+		c.Cloud = CloudVault
+		for _, kv := range [][2]string{
+			{"AGENT_KERBEROSVAULT_URI", c.Vault.URI},
+			{"AGENT_KERBEROSVAULT_ACCESS_KEY", c.Vault.AccessKey},
+			{"AGENT_KERBEROSVAULT_SECRET_KEY", c.Vault.SecretKey},
+			{"AGENT_KERBEROSVAULT_DIRECTORY", c.Vault.Directory},
+		} {
+			if kv[1] == "" {
+				errs = append(errs, fmt.Errorf("%s is required for AGENT_CLOUD=kstorage", kv[0]))
+			}
+		}
+	case "kerberoshub", "s3", "hub":
+		c.Cloud = CloudHub
+		for _, kv := range [][2]string{
+			{"AGENT_HUB_URI", c.Hub.URI},
+			{"AGENT_HUB_KEY", c.Hub.PublicKey},
+			{"AGENT_HUB_PRIVATE_KEY", c.Hub.PrivateKey},
+			{"AGENT_HUB_REGION", c.Hub.Region},
+		} {
+			if kv[1] == "" {
+				errs = append(errs, fmt.Errorf("%s is required for AGENT_CLOUD=kerberoshub", kv[0]))
+			}
+		}
+	default:
+		errs = append(errs, fmt.Errorf("AGENT_CLOUD: unsupported value %q (kstorage, kerberoshub or empty for local only)", getenv("AGENT_CLOUD")))
+	}
+	if c.Cloud == CloudLocal {
+		// Clips are the only copy: never delete them.
+		c.RemoveAfterUpload = false
+	}
+
+	return c, errors.Join(errs...)
+}
+
+func splitList(v string) []string {
+	var out []string
+	for _, part := range strings.Split(v, ",") {
+		if part = strings.TrimSpace(part); part != "" {
+			out = append(out, part)
+		}
+	}
+	return out
+}
+
+// parseDuration accepts Go durations plus a day suffix ("7d"); "0" is zero.
+func parseDuration(v string) (time.Duration, error) {
+	if days, ok := strings.CutSuffix(v, "d"); ok {
+		n, err := strconv.Atoi(days)
+		if err != nil || n < 0 {
+			return 0, fmt.Errorf("invalid duration %q", v)
+		}
+		return time.Duration(n) * 24 * time.Hour, nil
+	}
+	d, err := time.ParseDuration(v)
+	if err != nil || d < 0 {
+		return 0, fmt.Errorf("invalid duration %q", v)
+	}
+	return d, nil
+}

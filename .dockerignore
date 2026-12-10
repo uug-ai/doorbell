@@ -1,0 +1,8 @@
+# Send only what the image build needs (internal/ includes the test fixture).
+**
+!go.mod
+!go.sum
+!cmd/
+!cmd/**
+!internal/
+!internal/**

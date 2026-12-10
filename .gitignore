@@ -1,0 +1,5 @@
+/bin/
+/data/
+.env
+.env.local
+__debug_bin*
