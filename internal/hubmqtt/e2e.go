@@ -30,7 +30,7 @@ func ParseKeys(privatePEM, symmetric string) (*Keys, error) {
 	if strings.TrimSpace(privatePEM) == "" || symmetric == "" {
 		return nil, errors.New("end-to-end encryption needs AGENT_ENCRYPTION_PRIVATE_KEY and AGENT_ENCRYPTION_SYMMETRIC_KEY")
 	}
-	block, _ := pem.Decode([]byte(strings.ReplaceAll(privatePEM, `\n`, "\n")))
+	block, _ := pem.Decode([]byte(normalizePEM(privatePEM)))
 	if block == nil {
 		return nil, errors.New("AGENT_ENCRYPTION_PRIVATE_KEY: no PEM block")
 	}
@@ -43,6 +43,18 @@ func ParseKeys(privatePEM, symmetric string) (*Keys, error) {
 		return nil, errors.New("AGENT_ENCRYPTION_PRIVATE_KEY is not an RSA key")
 	}
 	return &Keys{Private: rsaKey, Symmetric: symmetric}, nil
+}
+
+// normalizePEM undoes the ways env files store a PEM on one line: "\n" or
+// "\\n" escapes, a backslash left before real line breaks (VS Code's env
+// file loader), surrounding quotes.
+func normalizePEM(s string) string {
+	s = strings.ReplaceAll(s, "\r", "")
+	s = strings.ReplaceAll(s, "\\\n", "\n")
+	s = strings.Trim(strings.TrimSpace(s), `"'`)
+	s = strings.ReplaceAll(s, `\\n`, "\n")
+	s = strings.ReplaceAll(s, `\n`, "\n")
+	return strings.TrimRight(s, `\`)
 }
 
 // open decrypts an encrypted_value: "<RSA-encrypted symmetric key>:::<AES

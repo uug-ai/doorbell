@@ -181,3 +181,21 @@ func TestEndToEnd(t *testing.T) {
 		t.Fatal("missing key")
 	}
 }
+
+func TestParseKeysEnvForms(t *testing.T) {
+	_, oneLine := testKeys(t) // "\n" escapes
+	real := strings.ReplaceAll(oneLine, `\n`, "\n")
+	forms := map[string]string{
+		"escaped":          oneLine,
+		"double escaped":   strings.ReplaceAll(oneLine, `\n`, `\\n`),
+		"real newlines":    real,
+		"VS Code envFile":  strings.ReplaceAll(real, "\n", "\\\n"),
+		"quoted":           `"` + oneLine + `"`,
+		"windows newlines": strings.ReplaceAll(real, "\n", "\r\n"),
+	}
+	for name, v := range forms {
+		if _, err := ParseKeys(v, "sym"); err != nil {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+}
