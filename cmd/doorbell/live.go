@@ -54,14 +54,15 @@ func sdmLogin(ctx context.Context, args []string) error {
 	}
 
 	fmt.Fprintf(os.Stderr, "\n1. Open this link, sign in with the Google account of the cameras, and allow access to them:\n\n   %s\n\n", sdm.AuthURL(project, clientID, *redirect))
-	fmt.Fprintf(os.Stderr, "2. Google then opens %s (the page itself does not matter).\n   Copy the whole address from the address bar.\n\n", *redirect)
+	fmt.Fprintf(os.Stderr, "   If Google says it hasn't verified this app, click Advanced and continue: it is your own project.\n")
+	fmt.Fprintf(os.Stderr, "2. Google then opens %s (the page itself does not matter).\n   Copy the whole address from the address bar; it contains ?code=...\n\n", *redirect)
 	answer, err := prompt(in, "Address (or just the code): ", true)
 	if err != nil {
 		return err
 	}
 	code := sdm.CodeFromInput(answer)
 	if code == "" {
-		return errors.New("no code given")
+		return errors.New("that address holds no code: copy it only once the browser shows www.google.com (on Google's \"hasn't verified this app\" page, click Advanced and continue first)")
 	}
 
 	oauth := &sdm.OAuth{ClientID: clientID, ClientSecret: secret, HTTP: upload.NewHTTPClient(false)}

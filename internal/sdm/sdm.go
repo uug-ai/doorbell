@@ -48,13 +48,12 @@ func AuthURL(projectID, clientID, redirectURI string) string {
 }
 
 // CodeFromInput accepts either the bare authorization code or the whole
-// redirect URL copied from the address bar.
+// redirect URL copied from the address bar. A URL without a code (an
+// address copied too early, e.g. from Google's warning page) yields "".
 func CodeFromInput(s string) string {
 	s = strings.TrimSpace(s)
 	if u, err := url.Parse(s); err == nil && u.Scheme != "" {
-		if c := u.Query().Get("code"); c != "" {
-			return c
-		}
+		return u.Query().Get("code")
 	}
 	return s
 }
