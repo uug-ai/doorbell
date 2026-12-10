@@ -22,7 +22,8 @@ type Config struct {
 	Password      string
 	HubKey        string
 	HubPrivateKey string
-	Hide          bool // hide outgoing payloads with the Hub private key
+	Hide          bool  // hide outgoing payloads with the Hub private key
+	Keys          *Keys // end-to-end encryption keys, if the account uses them
 	ClientID      string
 }
 
@@ -121,7 +122,7 @@ func Connect(ctx context.Context, cfg Config, handler Handler, log *slog.Logger)
 }
 
 func (c *Client) receive(raw []byte) {
-	m, err := Decode(raw, c.cfg.HubPrivateKey)
+	m, err := Decode(raw, c.cfg.HubPrivateKey, c.cfg.Keys)
 	if err != nil {
 		c.log.Debug("ignoring MQTT message", "error", err)
 		return
@@ -139,7 +140,7 @@ func (c *Client) receive(raw []byte) {
 
 // Publish sends an action for a device to Hub.
 func (c *Client) Publish(deviceID, action string, value map[string]any) error {
-	b, err := Encode(deviceID, action, value, c.cfg.HubPrivateKey, c.cfg.Hide, time.Now())
+	b, err := Encode(deviceID, action, value, c.cfg.HubPrivateKey, c.cfg.Hide, c.cfg.Keys, time.Now())
 	if err != nil {
 		return err
 	}

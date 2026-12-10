@@ -238,16 +238,22 @@ func startLiveView(ctx context.Context, cfg config.Config, ag *agent.Agent, log 
 		Relay:    live.RelayConfig{ICEServers: iceServers(cfg.MQTT), ForceTURN: cfg.MQTT.ForceTURN},
 		Log:      log,
 	}
+	var keys *hubmqtt.Keys
+	if cfg.MQTT.Encryption {
+		if keys, err = hubmqtt.ParseKeys(cfg.MQTT.EncryptionPrivateKey, cfg.MQTT.EncryptionSymmetricKey); err != nil {
+			return nil, err
+		}
+	}
 	mq, err := hubmqtt.Connect(ctx, hubmqtt.Config{
 		Brokers: cfg.MQTT.URI, Username: cfg.MQTT.Username, Password: cfg.MQTT.Password,
 		HubKey: cfg.Hub.PublicKey, HubPrivateKey: cfg.Hub.PrivateKey, Hide: cfg.MQTT.HubEncryption,
-		ClientID: cfg.DeviceKey,
+		Keys: keys, ClientID: cfg.DeviceKey,
 	}, svc.Handle, log)
 	if err != nil {
 		return nil, err
 	}
 	svc.SetPublisher(mq)
-	log.Info("live view on", "turn", cfg.MQTT.TURNURI != "", "force_turn", cfg.MQTT.ForceTURN)
+	log.Info("live view on", "turn", cfg.MQTT.TURNURI != "", "force_turn", cfg.MQTT.ForceTURN, "end_to_end_encryption", keys != nil)
 	return func() {
 		mq.Close()
 		svc.Close()

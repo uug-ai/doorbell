@@ -37,13 +37,13 @@ type Payload struct {
 	Value          map[string]any `json:"value"`
 }
 
-// ErrEndToEnd is returned for messages encrypted with the user's own keys
-// (Kerberos Agent "encryption"), which this agent does not hold.
-var ErrEndToEnd = errors.New("end-to-end encrypted message: not supported by the doorbell agent")
+// ErrEndToEnd is returned for end-to-end encrypted messages when the
+// agent has no encryption keys.
+var ErrEndToEnd = errors.New("end-to-end encrypted message, but no AGENT_ENCRYPTION_* keys set")
 
-// Decode parses a message from Hub and reveals a hidden payload with the
-// Hub private key.
-func Decode(raw []byte, hubPrivateKey string) (Message, error) {
+// Decode parses a message from Hub, reveals a hidden payload with the Hub
+// private key, and decrypts an end-to-end encrypted one with keys.
+func Decode(raw []byte, hubPrivateKey string, keys *Keys) (Message, error) {
 	var m Message
 	if err := json.Unmarshal(raw, &m); err != nil {
 		return Message{}, err
@@ -67,19 +67,35 @@ func Decode(raw []byte, hubPrivateKey string) (Message, error) {
 		m.Payload = p
 	}
 	if m.Encrypted && m.Payload.EncryptedValue != "" {
-		return Message{}, ErrEndToEnd
+		if keys == nil {
+			return Message{}, ErrEndToEnd
+		}
+		p, err := keys.open(m.Payload.EncryptedValue)
+		if err != nil {
+			return Message{}, err
+		}
+		m.Payload = p
 	}
 	return m, nil
 }
 
-// Encode wraps an action for Hub, hidden with the Hub private key when
-// hide is set (the Kerberos Agent's default).
-func Encode(deviceID, action string, value map[string]any, hubPrivateKey string, hide bool, now time.Time) ([]byte, error) {
+// Encode wraps an action for Hub: encrypted and signed with keys when set,
+// then hidden with the Hub private key when hide is set (the Kerberos
+// Agent's default).
+func Encode(deviceID, action string, value map[string]any, hubPrivateKey string, hide bool, keys *Keys, now time.Time) ([]byte, error) {
 	m := Message{
 		Mid:       newID(),
 		DeviceID:  deviceID,
 		Timestamp: now.Unix(),
 		Payload:   Payload{Action: action, DeviceID: deviceID, Value: value},
+	}
+	if keys != nil {
+		p, err := keys.seal(m.Payload)
+		if err != nil {
+			return nil, fmt.Errorf("encrypt message: %w", err)
+		}
+		m.Payload = p
+		m.Encrypted = true
 	}
 	if hide && hubPrivateKey != "" {
 		plain, err := json.Marshal(m.Payload)
@@ -92,6 +108,8 @@ func Encode(deviceID, action string, value map[string]any, hubPrivateKey string,
 		}
 		m.Hidden = true
 		m.Payload.HiddenValue = base64.StdEncoding.EncodeToString(ct)
+		m.Payload.EncryptedValue = ""
+		m.Payload.Signature = ""
 		m.Payload.Value = map[string]any{}
 	}
 	return json.Marshal(m)

@@ -57,6 +57,10 @@ type MQTT struct {
 	TURNPassword  string
 	ForceTURN     bool
 	HubEncryption bool
+	// End-to-end encryption with the account's own keys (AGENT_ENCRYPTION*).
+	Encryption             bool
+	EncryptionPrivateKey   string
+	EncryptionSymmetricKey string
 }
 
 // Enabled tells whether live view is configured.
@@ -153,6 +157,10 @@ func Load(getenv func(string) string) (Config, error) {
 			TURNPassword:  env("AGENT_TURN_PASSWORD", ""),
 			ForceTURN:     env("AGENT_FORCE_TURN", "false") == "true",
 			HubEncryption: env("AGENT_HUB_ENCRYPTION", "true") != "false",
+
+			Encryption:             env("AGENT_ENCRYPTION", "false") == "true",
+			EncryptionPrivateKey:   env("AGENT_ENCRYPTION_PRIVATE_KEY", ""),
+			EncryptionSymmetricKey: env("AGENT_ENCRYPTION_SYMMETRIC_KEY", ""),
 		},
 		LogFormat: env("LOG_FORMAT", "text"),
 		LogLevel:  env("LOG_LEVEL", "info"),
@@ -179,6 +187,10 @@ func Load(getenv func(string) string) (Config, error) {
 				errs = append(errs, fmt.Errorf("%s is required with GOOGLE_SDM_PROJECT_ID (live view; get the token with: doorbell sdm-login)", kv[0]))
 			}
 		}
+	}
+
+	if c.MQTT.Encryption && (c.MQTT.EncryptionPrivateKey == "" || c.MQTT.EncryptionSymmetricKey == "") {
+		errs = append(errs, errors.New("AGENT_ENCRYPTION=true needs AGENT_ENCRYPTION_PRIVATE_KEY and AGENT_ENCRYPTION_SYMMETRIC_KEY"))
 	}
 
 	for _, entry := range splitList(env("DOORBELL_CAMERAS", "")) {
