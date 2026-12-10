@@ -46,6 +46,10 @@ func TestCameras(t *testing.T) {
 			t.Errorf("camera %d key %q, want %q", i, several[i].Key, w)
 		}
 	}
+	// A mapped camera shows its key in Hub; others keep the Google name.
+	if several[0].Name != "fd" || several[0].Label != "Front door" || several[1].Name != "Back Garden!" {
+		t.Errorf("names: %q (label %q), %q", several[0].Name, several[0].Label, several[1].Name)
+	}
 }
 
 func TestPending(t *testing.T) {

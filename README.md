@@ -27,7 +27,8 @@ finished clips, then forward them.
   devices the Google Home app shows); every Nest camera and doorbell is
   picked up and read again every hour. With one camera it becomes the Hub
   device `AGENT_KEY`; with several, `AGENT_KEY-<camera name>`, unless
-  `DOORBELL_CAMERAS` maps them.
+  `DOORBELL_CAMERAS` maps them (a mapped camera's key is also its name in
+  Hub; others show the Google Home name).
 - **Events.** Every minute the agent lists each camera's events of the last
   3 hours (`DOORBELL_LOOKBACK`). That is all Google keeps without a
   subscription; with Nest Aware or Google Home Premium a longer lookback

@@ -51,6 +51,8 @@ func Cameras(devices []google.Device, cfg config.Config) []Camera {
 		case mapped && c.Key == skipKey:
 			c.Key = ""
 		case mapped:
+			// A key chosen in DOORBELL_CAMERAS is also the name Hub shows.
+			c.Name = c.Key
 		case len(nestCams) == 1:
 			c.Key = cfg.DeviceKey
 			if cfg.DeviceName != "" {
