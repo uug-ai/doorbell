@@ -143,7 +143,17 @@ func run(ctx context.Context) error {
 	}
 	s.log.Info("doorbell agent started", "version", version, "google_account", cfg.GoogleEmail,
 		"target", target, "since", since, "lookback", cfg.Lookback, "poll", cfg.PollInterval)
-	return agent.New(cfg, s.source, s.uploader, s.store, sender, s.log).Run(ctx)
+	ag := agent.New(cfg, s.source, s.uploader, s.store, sender, s.log)
+	if missing := cfg.LiveViewMissing(); len(missing) == 0 {
+		stop, err := startLiveView(ctx, cfg, ag, s.log)
+		if err != nil {
+			return err
+		}
+		defer stop()
+	} else {
+		s.log.Info("live view off", "missing", strings.Join(missing, ", "))
+	}
+	return ag.Run(ctx)
 }
 
 func list(ctx context.Context) error {

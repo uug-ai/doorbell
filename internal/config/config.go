@@ -44,6 +44,21 @@ type SDM struct {
 	RefreshToken string
 }
 
+// MQTT is the Hub broker used for live view signaling, with the WebRTC
+// relay settings (the Kerberos Agent's AGENT_MQTT_*, AGENT_STUN_URI,
+// AGENT_TURN_*, AGENT_FORCE_TURN, AGENT_HUB_ENCRYPTION).
+type MQTT struct {
+	URI           string
+	Username      string
+	Password      string
+	STUNURI       string
+	TURNURI       string
+	TURNUsername  string
+	TURNPassword  string
+	ForceTURN     bool
+	HubEncryption bool
+}
+
 // Enabled tells whether live view is configured.
 func (s SDM) Enabled() bool { return s.ProjectID != "" }
 
@@ -87,6 +102,7 @@ type Config struct {
 	Hub   Hub
 	Vault Vault
 	SDM   SDM
+	MQTT  MQTT
 
 	LogFormat string // text or json
 	LogLevel  string
@@ -126,6 +142,17 @@ func Load(getenv func(string) string) (Config, error) {
 			ClientID:     env("GOOGLE_SDM_CLIENT_ID", ""),
 			ClientSecret: env("GOOGLE_SDM_CLIENT_SECRET", ""),
 			RefreshToken: env("GOOGLE_SDM_REFRESH_TOKEN", ""),
+		},
+		MQTT: MQTT{
+			URI:           env("AGENT_MQTT_URI", ""),
+			Username:      env("AGENT_MQTT_USERNAME", ""),
+			Password:      env("AGENT_MQTT_PASSWORD", ""),
+			STUNURI:       env("AGENT_STUN_URI", ""),
+			TURNURI:       env("AGENT_TURN_URI", ""),
+			TURNUsername:  env("AGENT_TURN_USERNAME", ""),
+			TURNPassword:  env("AGENT_TURN_PASSWORD", ""),
+			ForceTURN:     env("AGENT_FORCE_TURN", "false") == "true",
+			HubEncryption: env("AGENT_HUB_ENCRYPTION", "true") != "false",
 		},
 		LogFormat: env("LOG_FORMAT", "text"),
 		LogLevel:  env("LOG_LEVEL", "info"),
@@ -229,6 +256,21 @@ func Load(getenv func(string) string) (Config, error) {
 	}
 
 	return c, errors.Join(errs...)
+}
+
+// LiveViewMissing lists what live view still needs; empty when it can run.
+func (c Config) LiveViewMissing() []string {
+	var missing []string
+	if !c.SDM.Enabled() {
+		missing = append(missing, "GOOGLE_SDM_* (doorbell sdm-login)")
+	}
+	if c.MQTT.URI == "" {
+		missing = append(missing, "AGENT_MQTT_URI")
+	}
+	if c.Hub.PublicKey == "" {
+		missing = append(missing, "AGENT_HUB_KEY")
+	}
+	return missing
 }
 
 func splitList(v string) []string {

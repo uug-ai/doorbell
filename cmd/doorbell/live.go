@@ -6,6 +6,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
@@ -15,8 +16,11 @@ import (
 	"github.com/pion/webrtc/v4"
 	"github.com/pion/webrtc/v4/pkg/media/h264writer"
 
+	"github.com/uug-ai/doorbell/internal/agent"
 	"github.com/uug-ai/doorbell/internal/config"
+	"github.com/uug-ai/doorbell/internal/hubmqtt"
 	"github.com/uug-ai/doorbell/internal/live"
+	"github.com/uug-ai/doorbell/internal/liveview"
 	"github.com/uug-ai/doorbell/internal/sdm"
 	"github.com/uug-ai/doorbell/internal/upload"
 )
@@ -204,4 +208,48 @@ func liveTest(ctx context.Context, args []string) error {
 		return errors.New("no video arrived")
 	}
 	return nil
+}
+
+// iceServers builds the viewer-side ICE servers from the agent's STUN and
+// TURN settings.
+func iceServers(m config.MQTT) []webrtc.ICEServer {
+	stun := m.STUNURI
+	if stun == "" {
+		stun = "stun:stun.l.google.com:19302"
+	}
+	servers := []webrtc.ICEServer{{URLs: []string{stun}}}
+	if m.TURNURI != "" {
+		servers = append(servers, webrtc.ICEServer{URLs: []string{m.TURNURI}, Username: m.TURNUsername, Credential: m.TURNPassword})
+	}
+	return servers
+}
+
+// startLiveView connects to Hub's MQTT broker and serves live view for the
+// agent's cameras through Google's SDM WebRTC streams.
+func startLiveView(ctx context.Context, cfg config.Config, ag *agent.Agent, log *slog.Logger) (func(), error) {
+	client, err := newSDMClient(cfg)
+	if err != nil {
+		return nil, err
+	}
+	svc := &liveview.Service{
+		Streamer: client,
+		Devices:  client,
+		Cameras:  ag.Cameras,
+		Relay:    live.RelayConfig{ICEServers: iceServers(cfg.MQTT), ForceTURN: cfg.MQTT.ForceTURN},
+		Log:      log,
+	}
+	mq, err := hubmqtt.Connect(ctx, hubmqtt.Config{
+		Brokers: cfg.MQTT.URI, Username: cfg.MQTT.Username, Password: cfg.MQTT.Password,
+		HubKey: cfg.Hub.PublicKey, HubPrivateKey: cfg.Hub.PrivateKey, Hide: cfg.MQTT.HubEncryption,
+		ClientID: cfg.DeviceKey,
+	}, svc.Handle, log)
+	if err != nil {
+		return nil, err
+	}
+	svc.SetPublisher(mq)
+	log.Info("live view on", "turn", cfg.MQTT.TURNURI != "", "force_turn", cfg.MQTT.ForceTURN)
+	return func() {
+		mq.Close()
+		svc.Close()
+	}, nil
 }

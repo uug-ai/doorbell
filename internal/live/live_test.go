@@ -79,8 +79,16 @@ func (c *camera) GenerateWebRTCStream(ctx context.Context, device, offer string)
 		return sdm.Stream{}, err
 	}
 	<-gathered
+	c.mu.Lock()
 	c.pc, c.track = pc, track
+	c.mu.Unlock()
 	return sdm.Stream{AnswerSDP: pc.LocalDescription().SDP, MediaSessionID: "m1", ExpiresAt: time.Now().Add(c.expires)}, nil
+}
+
+func (c *camera) videoTrack() *webrtc.TrackLocalStaticSample {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.track
 }
 
 func (c *camera) ExtendWebRTCStream(ctx context.Context, device, id string) (sdm.Stream, error) {
@@ -127,7 +135,7 @@ func TestOpenReceivesVideoExtendsAndStops(t *testing.T) {
 	go func() {
 		nal := []byte{0, 0, 0, 1, 0x65, 0x88, 0x84, 0x00}
 		for ctx.Err() == nil {
-			_ = cam.track.WriteSample(mediaSample(nal))
+			_ = cam.videoTrack().WriteSample(mediaSample(nal))
 			time.Sleep(20 * time.Millisecond)
 		}
 	}()

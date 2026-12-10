@@ -14,6 +14,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/pion/rtcp"
 	"github.com/pion/webrtc/v4"
 
 	"github.com/uug-ai/doorbell/internal/sdm"
@@ -44,8 +45,11 @@ type Session struct {
 	sessionID string
 	expires   time.Time
 
+	videoSSRC atomic.Uint32
+
 	connected chan struct{}
 	failed    chan error
+	closedCh  chan struct{}
 	once      sync.Once
 	closed    atomic.Bool
 	cancel    context.CancelFunc
@@ -98,8 +102,12 @@ func Open(ctx context.Context, streamer Streamer, device string, onTrack func(Tr
 	s := &Session{
 		pc: pc, streamer: streamer, device: device, log: log,
 		connected: make(chan struct{}), failed: make(chan error, 1), done: make(chan struct{}),
+		closedCh: make(chan struct{}),
 	}
 	pc.OnTrack(func(t *webrtc.TrackRemote, _ *webrtc.RTPReceiver) {
+		if t.Kind() == webrtc.RTPCodecTypeVideo {
+			s.videoSSRC.Store(uint32(t.SSRC()))
+		}
 		if onTrack != nil {
 			onTrack(Track{Kind: t.Kind().String(), Codec: t.Codec().MimeType, Track: t})
 		}
@@ -152,8 +160,19 @@ func (s *Session) WaitConnected(ctx context.Context) error {
 	}
 }
 
+// RequestKeyframe asks the camera for a full frame (RTCP PLI), so a viewer
+// that joins mid-stream gets a picture straight away.
+func (s *Session) RequestKeyframe() {
+	if ssrc := s.videoSSRC.Load(); ssrc != 0 {
+		_ = s.pc.WriteRTCP([]rtcp.Packet{&rtcp.PictureLossIndication{MediaSSRC: ssrc}})
+	}
+}
+
 // Failed reports a connection failure after the stream started.
 func (s *Session) Failed() <-chan error { return s.failed }
+
+// Done is closed once the session is closed.
+func (s *Session) Done() <-chan struct{} { return s.closedCh }
 
 // keepAlive extends the stream 30 seconds before Google would end it.
 func (s *Session) keepAlive(ctx context.Context) {
@@ -215,6 +234,7 @@ func (s *Session) Close() {
 	if !s.closed.CompareAndSwap(false, true) {
 		return
 	}
+	defer close(s.closedCh)
 	if s.cancel != nil {
 		s.cancel()
 		<-s.done

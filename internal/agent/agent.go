@@ -85,6 +85,14 @@ func New(cfg config.Config, source Source, uploader upload.Uploader, store *chec
 }
 
 // Run blocks until ctx is cancelled.
+// Cameras returns the cameras of the last successful camera list read.
+func (a *Agent) Cameras() []Camera {
+	if p := a.cameras.Load(); p != nil {
+		return *p
+	}
+	return nil
+}
+
 func (a *Agent) Run(ctx context.Context) error {
 	go a.heartbeatLoop(ctx)
 	for {

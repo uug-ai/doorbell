@@ -1,0 +1,130 @@
+// Package hubmqtt speaks the Kerberos Agent's MQTT protocol with Hub: Hub
+// publishes requests for an account's agents on kerberos/agent/<hub key>,
+// agents answer on kerberos/hub/<hub key>. Each message names the device it
+// is for; payloads can be hidden with the Hub private key.
+package hubmqtt
+
+import (
+	"crypto/rand"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"time"
+)
+
+// Message is the envelope on both topics.
+type Message struct {
+	Mid         string  `json:"mid"`
+	DeviceID    string  `json:"device_id"`
+	Timestamp   int64   `json:"timestamp"`
+	Encrypted   bool    `json:"encrypted"`
+	Hidden      bool    `json:"hidden"`
+	PublicKey   string  `json:"public_key"`
+	Fingerprint string  `json:"fingerprint"`
+	Payload     Payload `json:"payload"`
+}
+
+// Payload carries the action; Value holds its fields, or HiddenValue the
+// whole payload encrypted with the Hub private key.
+type Payload struct {
+	Version        string         `json:"version"`
+	Action         string         `json:"action"`
+	DeviceID       string         `json:"device_id"`
+	Signature      string         `json:"signature"`
+	EncryptedValue string         `json:"encrypted_value"`
+	HiddenValue    string         `json:"hidden_value"`
+	Value          map[string]any `json:"value"`
+}
+
+// ErrEndToEnd is returned for messages encrypted with the user's own keys
+// (Kerberos Agent "encryption"), which this agent does not hold.
+var ErrEndToEnd = errors.New("end-to-end encrypted message: not supported by the doorbell agent")
+
+// Decode parses a message from Hub and reveals a hidden payload with the
+// Hub private key.
+func Decode(raw []byte, hubPrivateKey string) (Message, error) {
+	var m Message
+	if err := json.Unmarshal(raw, &m); err != nil {
+		return Message{}, err
+	}
+	if m.Hidden && m.Payload.HiddenValue != "" {
+		if hubPrivateKey == "" {
+			return Message{}, errors.New("hidden message but no Hub private key")
+		}
+		ct, err := base64.StdEncoding.DecodeString(m.Payload.HiddenValue)
+		if err != nil {
+			return Message{}, fmt.Errorf("hidden value: %w", err)
+		}
+		plain, err := aesDecrypt(ct, hubPrivateKey)
+		if err != nil {
+			return Message{}, fmt.Errorf("reveal hidden message: %w", err)
+		}
+		var p Payload
+		if err := json.Unmarshal(plain, &p); err != nil {
+			return Message{}, fmt.Errorf("hidden payload: %w", err)
+		}
+		m.Payload = p
+	}
+	if m.Encrypted && m.Payload.EncryptedValue != "" {
+		return Message{}, ErrEndToEnd
+	}
+	return m, nil
+}
+
+// Encode wraps an action for Hub, hidden with the Hub private key when
+// hide is set (the Kerberos Agent's default).
+func Encode(deviceID, action string, value map[string]any, hubPrivateKey string, hide bool, now time.Time) ([]byte, error) {
+	m := Message{
+		Mid:       newID(),
+		DeviceID:  deviceID,
+		Timestamp: now.Unix(),
+		Payload:   Payload{Action: action, DeviceID: deviceID, Value: value},
+	}
+	if hide && hubPrivateKey != "" {
+		plain, err := json.Marshal(m.Payload)
+		if err != nil {
+			return nil, err
+		}
+		ct, err := aesEncrypt(plain, hubPrivateKey)
+		if err != nil {
+			return nil, err
+		}
+		m.Hidden = true
+		m.Payload.HiddenValue = base64.StdEncoding.EncodeToString(ct)
+		m.Payload.Value = map[string]any{}
+	}
+	return json.Marshal(m)
+}
+
+// Into converts a payload value into a typed struct.
+func Into(value map[string]any, dst any) error {
+	b, err := json.Marshal(value)
+	if err != nil {
+		return err
+	}
+	return json.Unmarshal(b, dst)
+}
+
+func newID() string {
+	var b [16]byte
+	_, _ = rand.Read(b[:])
+	b[6] = b[6]&0x0f | 0x40
+	b[8] = b[8]&0x3f | 0x80
+	return fmt.Sprintf("%x-%x-%x-%x-%x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:])
+}
+
+// RequestHDStream is a viewer's WebRTC offer (request-hd-stream).
+type RequestHDStream struct {
+	Timestamp          int64  `json:"timestamp"`
+	SessionID          string `json:"session_id"`
+	SessionDescription string `json:"session_description"` // base64 SDP
+	Quality            string `json:"quality,omitempty"`
+}
+
+// HDCandidate is one trickled ICE candidate (receive-hd-candidates).
+type HDCandidate struct {
+	Timestamp int64  `json:"timestamp"`
+	SessionID string `json:"session_id"`
+	Candidate string `json:"candidate"`
+}

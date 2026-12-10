@@ -129,8 +129,17 @@ go run ./cmd/doorbell live-test "Front door"   # saves 20 s of H.264 to data/liv
 
 The agent sends Google an offer in the shape it requires (audio, video, data
 channel; all candidates), receives H.264 and Opus with Pion, and extends the
-stream before its five minutes run out. Serving it to Hub viewers is the next
-step.
+stream before its five minutes run out.
+
+With `AGENT_MQTT_URI` and `AGENT_HUB_KEY` also set, `run` serves Hub's live
+view like the Kerberos Agent: Hub's viewer publishes `request-hd-stream` (its
+offer) and `receive-hd-candidates` on `kerberos/agent/<hub key>`; the agent
+answers with `receive-hd-answer` and its candidates on `kerberos/hub/<hub
+key>`, hidden with the Hub private key. Each camera has one Google stream,
+opened by the first viewer and shared by all; the RTP packets are passed on
+unchanged, keyframe requests go back to the camera, and the stream stops 20 s
+after the last viewer leaves. Hub shows it in HD mode (WebRTC); SD mode
+(snapshots) is not served.
 
 | Request | Use |
 |---|---|
@@ -147,7 +156,9 @@ internal/agent       poll loop, camera mapping, heartbeats, download and upload
 internal/google      sign-in (master token, access tokens) and home graph
 internal/nest        event manifest and clip download
 internal/sdm         official SDM API: OAuth, devices, WebRTC stream commands
-internal/live        WebRTC session to a camera (Pion), kept alive
+internal/live        WebRTC session to a camera (Pion), relay to viewers
+internal/liveview    Hub live view requests → relay per camera
+internal/hubmqtt     the Kerberos Agent's MQTT protocol with Hub
 internal/mp4         remux to fragmented MP4, duration
 internal/upload      tus and legacy uploads to Vault and Hub
 internal/heartbeat   agent heartbeat payload
