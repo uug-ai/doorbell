@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/pion/rtcp"
@@ -57,8 +58,16 @@ type Relay struct {
 	cfg      RelayConfig
 	log      *slog.Logger
 
-	video *webrtc.TrackLocalStaticRTP
-	audio *webrtc.TrackLocalStaticRTP
+	video    *webrtc.TrackLocalStaticRTP
+	audio    *webrtc.TrackLocalStaticRTP
+	videoOut *output
+	audioOut *output
+
+	// Per Google stream: forwarding of video starts at its first keyframe;
+	// until then viewers get the placeholder.
+	keyframe atomic.Bool
+	stats    struct{ videoPackets, videoBytes, keyframes, audioPackets atomic.Int64 }
+	stop     chan struct{}
 
 	mu        sync.Mutex
 	session   *Session
@@ -91,11 +100,15 @@ func NewRelay(key, device string, streamer Streamer, signaler Signaler, cfg Rela
 	if err != nil {
 		return nil, err
 	}
-	return &Relay{
+	r := &Relay{
 		key: key, device: device, streamer: streamer, signaler: signaler, cfg: cfg,
 		log: log.With("camera", key), video: video, audio: audio,
+		videoOut: newOutput(video, 3000), audioOut: newOutput(audio, 960),
 		viewers: map[string]*viewer{}, pending: map[string][]string{},
-	}, nil
+		stop: make(chan struct{}),
+	}
+	go r.statsLoop()
+	return r, nil
 }
 
 // Viewers is the number of connected or connecting viewers.
@@ -298,6 +311,7 @@ func (r *Relay) stopIfIdle() {
 	s := r.session
 	r.session = nil
 	r.mu.Unlock()
+	r.keyframe.Store(false)
 	r.log.Info("no viewers left, stopping the Google stream")
 	s.Close()
 }
@@ -312,6 +326,8 @@ func (r *Relay) ensureGoogle() {
 	}
 	r.opening = true
 	r.mu.Unlock()
+	r.keyframe.Store(false)
+	go r.placeholderLoop()
 	go r.openGoogle()
 }
 
@@ -350,6 +366,7 @@ func (r *Relay) openGoogle() {
 	r.mu.Unlock()
 	r.log.Info("Google stream connected", "after", time.Since(started).Round(time.Millisecond))
 	go r.watch(s)
+	go r.keyframeLoop(s, started)
 }
 
 // watch reopens the Google stream when it fails while viewers are left.
@@ -368,6 +385,7 @@ func (r *Relay) watch(s *Session) {
 	r.session = nil
 	viewers := len(r.viewers)
 	r.mu.Unlock()
+	r.keyframe.Store(false)
 	s.Close()
 	r.log.Warn("Google stream ended", "error", err, "viewers", viewers)
 	if viewers > 0 {
@@ -376,32 +394,111 @@ func (r *Relay) watch(s *Session) {
 	}
 }
 
-// forward copies a Google track's packets to the viewers' track.
+// forward passes a Google track's packets on to the viewers. Video starts
+// at the stream's first keyframe; earlier packets cannot be decoded.
 func (r *Relay) forward(t Track) {
-	dst := r.audio
-	if t.Kind == "video" {
-		dst = r.video
-	}
 	r.log.Debug("Google track", "kind", t.Kind, "codec", t.Codec)
+	source := t.Track
 	go func() {
 		for {
 			pkt, _, err := t.Track.ReadRTP()
 			if err != nil {
 				return
 			}
-			if err := dst.WriteRTP(pkt); err != nil && !errors.Is(err, io.ErrClosedPipe) {
+			out := r.audioOut
+			if t.Kind == "video" {
+				r.stats.videoPackets.Add(1)
+				r.stats.videoBytes.Add(int64(len(pkt.Payload)))
+				if isH264Keyframe(pkt.Payload) {
+					r.stats.keyframes.Add(1)
+					r.keyframe.Store(true)
+				}
+				if !r.keyframe.Load() {
+					continue
+				}
+				out = r.videoOut
+			} else {
+				r.stats.audioPackets.Add(1)
+			}
+			if err := out.write(source, pkt); err != nil && !errors.Is(err, io.ErrClosedPipe) {
 				r.log.Debug("forward packet", "kind", t.Kind, "error", err)
 			}
 		}
 	}()
-	if t.Kind == "video" {
-		r.requestKeyframe()
+}
+
+// placeholderLoop sends the placeholder frame to viewers until Google's
+// first keyframe arrives, so the player shows a picture while the doorbell
+// wakes up.
+func (r *Relay) placeholderLoop() {
+	pkts := placeholderPackets()
+	source := &pkts
+	tick := time.NewTicker(250 * time.Millisecond)
+	defer tick.Stop()
+	for i := 0; i < 240; i++ { // at most a minute
+		if r.keyframe.Load() || r.Viewers() == 0 {
+			return
+		}
+		for n, p := range pkts {
+			cp := *p
+			cp.Timestamp = uint32(i) * 22500 // 250 ms apart
+			cp.SequenceNumber = uint16(n)
+			_ = r.videoOut.write(source, &cp)
+		}
+		select {
+		case <-r.stop:
+			return
+		case <-tick.C:
+		}
+	}
+}
+
+// keyframeLoop asks the camera for a keyframe every second until one
+// arrives; a battery doorbell may otherwise send its first one late.
+func (r *Relay) keyframeLoop(s *Session, started time.Time) {
+	for i := 0; i < 15; i++ {
+		if r.keyframe.Load() {
+			r.log.Info("first picture from the camera", "after", time.Since(started).Round(time.Millisecond))
+			return
+		}
+		s.RequestKeyframe()
+		select {
+		case <-s.Done():
+			return
+		case <-r.stop:
+			return
+		case <-time.After(time.Second):
+		}
+	}
+	if !r.keyframe.Load() {
+		r.log.Warn("no keyframe from the camera after 15 s")
+	}
+}
+
+// statsLoop logs what came from Google every 10 s while someone watches.
+func (r *Relay) statsLoop() {
+	tick := time.NewTicker(10 * time.Second)
+	defer tick.Stop()
+	for {
+		select {
+		case <-r.stop:
+			return
+		case <-tick.C:
+		}
+		v, b, k, a := r.stats.videoPackets.Swap(0), r.stats.videoBytes.Swap(0), r.stats.keyframes.Swap(0), r.stats.audioPackets.Swap(0)
+		if n := r.Viewers(); n > 0 || v > 0 {
+			r.log.Info("live view stats", "viewers", n, "video_packets", v, "video_kbit_s", b*8/10/1000,
+				"keyframes", k, "audio_packets", a, "streaming", r.keyframe.Load())
+		}
 	}
 }
 
 // Close drops all viewers and stops the Google stream.
 func (r *Relay) Close() {
 	r.mu.Lock()
+	if !r.closed {
+		close(r.stop)
+	}
 	r.closed = true
 	if r.idleTimer != nil {
 		r.idleTimer.Stop()
