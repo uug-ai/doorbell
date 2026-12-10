@@ -35,6 +35,18 @@ type Vault struct {
 	Provider  string
 }
 
+// SDM is the Device Access project used for live view (Google's official
+// Smart Device Management API). Optional: without it there is no live view.
+type SDM struct {
+	ProjectID    string
+	ClientID     string
+	ClientSecret string
+	RefreshToken string
+}
+
+// Enabled tells whether live view is configured.
+func (s SDM) Enabled() bool { return s.ProjectID != "" }
+
 // Camera maps a Google camera (by name or Nest device ID) to a Hub device.
 type Camera struct {
 	Match string // camera name (case-insensitive) or Nest device ID
@@ -74,6 +86,7 @@ type Config struct {
 	Cloud string // CloudLocal, CloudVault or CloudHub
 	Hub   Hub
 	Vault Vault
+	SDM   SDM
 
 	LogFormat string // text or json
 	LogLevel  string
@@ -108,6 +121,12 @@ func Load(getenv func(string) string) (Config, error) {
 			Directory: env("AGENT_KERBEROSVAULT_DIRECTORY", ""),
 			Provider:  env("AGENT_KERBEROSVAULT_PROVIDER", ""),
 		},
+		SDM: SDM{
+			ProjectID:    env("GOOGLE_SDM_PROJECT_ID", ""),
+			ClientID:     env("GOOGLE_SDM_CLIENT_ID", ""),
+			ClientSecret: env("GOOGLE_SDM_CLIENT_SECRET", ""),
+			RefreshToken: env("GOOGLE_SDM_REFRESH_TOKEN", ""),
+		},
 		LogFormat: env("LOG_FORMAT", "text"),
 		LogLevel:  env("LOG_LEVEL", "info"),
 	}
@@ -121,6 +140,18 @@ func Load(getenv func(string) string) (Config, error) {
 	}
 	if c.GoogleMasterToken == "" {
 		errs = append(errs, errors.New("GOOGLE_MASTER_TOKEN is required (get one with: doorbell login)"))
+	}
+
+	if c.SDM.Enabled() {
+		for _, kv := range [][2]string{
+			{"GOOGLE_SDM_CLIENT_ID", c.SDM.ClientID},
+			{"GOOGLE_SDM_CLIENT_SECRET", c.SDM.ClientSecret},
+			{"GOOGLE_SDM_REFRESH_TOKEN", c.SDM.RefreshToken},
+		} {
+			if kv[1] == "" {
+				errs = append(errs, fmt.Errorf("%s is required with GOOGLE_SDM_PROJECT_ID (live view; get the token with: doorbell sdm-login)", kv[0]))
+			}
+		}
 	}
 
 	for _, entry := range splitList(env("DOORBELL_CAMERAS", "")) {

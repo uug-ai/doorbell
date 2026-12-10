@@ -106,13 +106,48 @@ to be on the doorbell's network.
 | `GET nest-camera-frontend.googleapis.com/dashmanifest/namespace/nest-phoenix-prod/device/<id>` | events in a time range, as a DASH manifest (one `Period` per event: `programDateTime`, `duration`) |
 | `GET nest-camera-frontend.googleapis.com/mp4clip/namespace/nest-phoenix-prod/device/<id>` | the MP4 of a time range (`start_time`, `end_time` in Unix ms) |
 
+## Live view (in progress)
+
+Live view uses Google's official Smart Device Management (SDM) API, because
+only SDM can open a live stream (WebRTC for battery doorbells and newer
+cameras). It needs a [Device Access](https://console.nest.google.com/device-access)
+project with an OAuth client (`https://www.google.com` as an authorized
+redirect URI; consent screen *In production*, or the sign-in expires after 7
+days). Sign in once:
+
+```sh
+go run ./cmd/doorbell sdm-login >> .env.local
+```
+
+It asks for the project ID, client ID and client secret, prints a consent
+link, and takes the address Google redirects to. Then check the Google side:
+
+```sh
+set -a; . ./.env.local; set +a
+go run ./cmd/doorbell live-test "Front door"   # saves 20 s of H.264 to data/live/
+```
+
+The agent sends Google an offer in the shape it requires (audio, video, data
+channel; all candidates), receives H.264 and Opus with Pion, and extends the
+stream before its five minutes run out. Serving it to Hub viewers is the next
+step.
+
+| Request | Use |
+|---|---|
+| `nestservices.google.com/partnerconnections/<project>/auth` | one-time consent → authorization code |
+| `POST oauth2.googleapis.com/token` | code → refresh token; refresh token → access token |
+| `GET smartdevicemanagement.googleapis.com/v1/enterprises/<project>/devices` | cameras and their live stream protocols |
+| `POST .../devices/<id>:executeCommand` | `GenerateWebRtcStream`, `ExtendWebRtcStream`, `StopWebRtcStream` |
+
 ## Layout
 
 ```
-cmd/doorbell         run, list, login, version
+cmd/doorbell         run, list, login, sdm-login, live-test, version
 internal/agent       poll loop, camera mapping, heartbeats, download and upload
 internal/google      sign-in (master token, access tokens) and home graph
 internal/nest        event manifest and clip download
+internal/sdm         official SDM API: OAuth, devices, WebRTC stream commands
+internal/live        WebRTC session to a camera (Pion), kept alive
 internal/mp4         remux to fragmented MP4, duration
 internal/upload      tus and legacy uploads to Vault and Hub
 internal/heartbeat   agent heartbeat payload

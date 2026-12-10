@@ -4,6 +4,8 @@
 //	doorbell run      poll the account's cameras and forward new event clips (default)
 //	doorbell list     print the cameras and their recent events
 //	doorbell login    get a master token (app password, or --oauth-token)
+//	doorbell sdm-login  sign in to a Device Access project once (live view)
+//	doorbell live-test  open a live stream to a camera and save some video
 //	doorbell version  print the version
 package main
 
@@ -51,10 +53,14 @@ func main() {
 		err = list(ctx)
 	case "login":
 		err = login(ctx, os.Args[2:])
+	case "sdm-login":
+		err = sdmLogin(ctx, os.Args[2:])
+	case "live-test":
+		err = liveTest(ctx, os.Args[2:])
 	case "version":
 		fmt.Println(version)
 	default:
-		fmt.Fprintf(os.Stderr, "usage: doorbell [run|list|login|version]\n")
+		fmt.Fprintf(os.Stderr, "usage: doorbell [run|list|login|sdm-login|live-test|version]\n")
 		os.Exit(2)
 	}
 	if err != nil {

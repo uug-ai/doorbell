@@ -43,3 +43,20 @@ func TestLoadErrors(t *testing.T) {
 		t.Fatal("error leaks a token")
 	}
 }
+
+func TestLoadSDM(t *testing.T) {
+	base := map[string]string{"AGENT_KEY": "home", "GOOGLE_EMAIL": "me@example.com", "GOOGLE_MASTER_TOKEN": "aas_et/x"}
+	c, err := Load(getenv(base))
+	if err != nil || c.SDM.Enabled() {
+		t.Fatalf("live view must be off by default: %+v %v", c.SDM, err)
+	}
+	base["GOOGLE_SDM_PROJECT_ID"] = "p"
+	if _, err := Load(getenv(base)); err == nil || !strings.Contains(err.Error(), "GOOGLE_SDM_REFRESH_TOKEN") {
+		t.Fatalf("incomplete SDM settings: %v", err)
+	}
+	base["GOOGLE_SDM_CLIENT_ID"], base["GOOGLE_SDM_CLIENT_SECRET"], base["GOOGLE_SDM_REFRESH_TOKEN"] = "id", "secret", "1//r"
+	c, err = Load(getenv(base))
+	if err != nil || !c.SDM.Enabled() || c.SDM.RefreshToken != "1//r" {
+		t.Fatalf("%+v %v", c.SDM, err)
+	}
+}
