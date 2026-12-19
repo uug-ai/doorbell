@@ -1,7 +1,8 @@
 // Package liveview serves Hub's live view for the doorbell agent's cameras:
 // it takes viewers' WebRTC offers from Hub over MQTT (the Kerberos Agent's
 // request-hd-stream protocol), and passes each camera's Google stream on to
-// them through a live.Relay.
+// them through a live.Relay. The live view's record button records that
+// stream (see record.go).
 package liveview
 
 import (
@@ -30,17 +31,23 @@ type DeviceLister interface {
 
 // Service routes Hub requests to one relay per camera.
 type Service struct {
-	Streamer live.Streamer
-	Devices  DeviceLister
-	Cameras  func() []agent.Camera
-	Relay    live.RelayConfig
-	Log      *slog.Logger
+	Streamer  live.Streamer
+	Devices   DeviceLister
+	Cameras   func() []agent.Camera
+	Relay     live.RelayConfig
+	Log       *slog.Logger
+	Recording RecordingConfig
 
 	mu        sync.Mutex
 	publisher Publisher
 	relays    map[string]*live.Relay
 	sdmCache  []sdm.Device
 	sdmRead   time.Time
+
+	recordings   map[string]*manualRecording // by device key
+	closing      bool
+	deliveries   sync.WaitGroup
+	recordSource func(agent.Camera) (recordSource, error) // tests; default: the camera's relay
 }
 
 // SetPublisher sets where answers and candidates go.
@@ -74,7 +81,7 @@ func (s *Service) publish(deviceKey, action string, value map[string]any) error 
 // that are not this agent's cameras are ignored.
 func (s *Service) Handle(deviceID string, p hubmqtt.Payload) {
 	switch p.Action {
-	case "request-hd-stream", "receive-hd-candidates":
+	case "request-hd-stream", "receive-hd-candidates", "record":
 	default:
 		return
 	}
@@ -84,6 +91,13 @@ func (s *Service) Handle(deviceID string, p hubmqtt.Payload) {
 	}
 	log := s.Log.With("camera", cam.Label, "device_key", cam.Key)
 	switch p.Action {
+	case "record":
+		var cmd hubmqtt.RecordCommand
+		if err := hubmqtt.Into(p.Value, &cmd); err != nil {
+			log.Debug("ignoring malformed record request", "error", err)
+			return
+		}
+		s.handleRecord(cam, cmd, log)
 	case "request-hd-stream":
 		var req hubmqtt.RequestHDStream
 		if err := hubmqtt.Into(p.Value, &req); err != nil || req.SessionID == "" {
@@ -198,8 +212,9 @@ func (s *Service) sdmDevices() ([]sdm.Device, error) {
 	return devices, nil
 }
 
-// Close stops all relays.
+// Close finishes the recordings and stops all relays.
 func (s *Service) Close() {
+	s.closeRecordings()
 	s.mu.Lock()
 	relays := s.relays
 	s.relays = nil
