@@ -18,9 +18,11 @@ import (
 
 	"github.com/uug-ai/doorbell/internal/agent"
 	"github.com/uug-ai/doorbell/internal/config"
+	"github.com/uug-ai/doorbell/internal/heartbeat"
 	"github.com/uug-ai/doorbell/internal/hubmqtt"
 	"github.com/uug-ai/doorbell/internal/live"
 	"github.com/uug-ai/doorbell/internal/liveview"
+	"github.com/uug-ai/doorbell/internal/provider"
 	"github.com/uug-ai/doorbell/internal/record"
 	"github.com/uug-ai/doorbell/internal/sdm"
 	"github.com/uug-ai/doorbell/internal/upload"
@@ -106,42 +108,41 @@ func newSDMClient(cfg config.Config) (*sdm.Client, error) {
 }
 
 // liveTest opens a live stream to one camera, saves its video as raw H.264
-// and prints what arrived. It checks the Google side of live view.
+// and prints what arrived. It checks the vendor side of live view.
 func liveTest(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("live-test", flag.ExitOnError)
 	seconds := fs.Int("seconds", 20, "how long to receive")
 	_ = fs.Parse(args)
 	match := strings.Join(fs.Args(), " ")
 
-	cfg, err := config.Load(os.Getenv)
+	s, err := load()
 	if err != nil {
 		return err
 	}
-	log := newLogger(cfg)
-	client, err := newSDMClient(cfg)
+	cfg, log := s.cfg, s.log
+	lp, ok := s.source.(provider.LiveProvider)
+	if !ok {
+		return fmt.Errorf("the %s provider has no live view", s.source.Name())
+	}
+	ag := agent.New(cfg, s.source, nil, s.store, &heartbeat.Sender{}, slog.New(slog.DiscardHandler))
+	cams, err := ag.LoadCameras(ctx)
 	if err != nil {
 		return err
 	}
-	devices, err := client.Devices(ctx)
-	if err != nil {
-		return err
-	}
-	var cam *sdm.Device
-	for i, d := range devices {
-		if !d.SupportsWebRTC() {
-			continue
-		}
-		if match == "" || strings.EqualFold(d.Label, match) || d.ID() == match {
-			cam = &devices[i]
-			break
+	var cam *agent.Camera
+	var names []string
+	for i, c := range cams {
+		names = append(names, fmt.Sprintf("%q", c.Label))
+		if cam == nil && (match == "" || strings.EqualFold(c.Label, match) || c.ID == match) {
+			cam = &cams[i]
 		}
 	}
 	if cam == nil {
-		var names []string
-		for _, d := range devices {
-			names = append(names, fmt.Sprintf("%q (live=%s)", d.Label, strings.Join(d.LiveStreamProtocols(), ",")))
-		}
-		return fmt.Errorf("no WebRTC camera matches %q; the project sees: %s", match, strings.Join(names, ", "))
+		return fmt.Errorf("no camera matches %q; the account has: %s", match, strings.Join(names, ", "))
+	}
+	opener, err := lp.LiveStream(ctx, cam.Provider())
+	if err != nil {
+		return err
 	}
 
 	dir := filepath.Join(cfg.DataDir, "live")
@@ -180,8 +181,8 @@ func liveTest(ctx context.Context, args []string) error {
 		}()
 	}
 
-	log.Info("opening live stream", "camera", cam.Label, "id", cam.ID())
-	session, err := live.Open(ctx, client, cam.Name, onTrack, log)
+	log.Info("opening live stream", "provider", s.source.Name(), "camera", cam.Label, "id", cam.ID)
+	session, err := opener.Open(ctx, onTrack, log, live.Options{NoExtend: cam.Battery})
 	if err != nil {
 		return err
 	}
@@ -190,7 +191,7 @@ func liveTest(ctx context.Context, args []string) error {
 	err = session.WaitConnected(connectCtx)
 	cancel()
 	if err != nil {
-		return fmt.Errorf("connect to Google: %w", err)
+		return fmt.Errorf("connect to the camera: %w", err)
 	}
 	log.Info("connected", "after", time.Since(started).Round(time.Millisecond))
 
@@ -226,15 +227,16 @@ func iceServers(m config.MQTT) []webrtc.ICEServer {
 }
 
 // startLiveView connects to Hub's MQTT broker and serves live view for the
-// agent's cameras through Google's SDM WebRTC streams.
-func startLiveView(ctx context.Context, cfg config.Config, ag *agent.Agent, log *slog.Logger) (func(), error) {
-	client, err := newSDMClient(cfg)
-	if err != nil {
-		return nil, err
+// agent's cameras through the provider's WebRTC streams.
+func startLiveView(ctx context.Context, cfg config.Config, ag *agent.Agent, source provider.Provider, log *slog.Logger) (func(), error) {
+	lp, ok := source.(provider.LiveProvider)
+	if !ok {
+		log.Info("live view off: the provider cannot stream", "provider", source.Name())
+		return func() {}, nil
 	}
+	var err error
 	svc := &liveview.Service{
-		Streamer: client,
-		Devices:  client,
+		Provider: lp,
 		Cameras:  ag.Cameras,
 		Relay:    live.RelayConfig{ICEServers: iceServers(cfg.MQTT), ForceTURN: cfg.MQTT.ForceTURN},
 		Log:      log,
