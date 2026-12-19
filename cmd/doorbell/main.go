@@ -1,10 +1,12 @@
-// Command doorbell forwards Google Nest doorbell and camera event clips to
-// Kerberos Vault or Hub.
+// Command doorbell forwards doorbell and camera event clips from a vendor
+// cloud (Google Nest by default, or Ring: DOORBELL_PROVIDER) to Kerberos
+// Vault or Hub, and serves Hub's live view.
 //
 //	doorbell run      poll the account's cameras and forward new event clips (default)
 //	doorbell list     print the cameras and their recent events
-//	doorbell login    get a master token (app password, or --oauth-token)
-//	doorbell sdm-login  sign in to a Device Access project once (live view)
+//	doorbell login    Nest: get a master token (app password, or --oauth-token)
+//	doorbell sdm-login  Nest: sign in to a Device Access project once (live view)
+//	doorbell ring-login Ring: sign in once and get a refresh token
 //	doorbell live-test  open a live stream to a camera and save some video
 //	doorbell version  print the version
 package main
@@ -31,7 +33,7 @@ import (
 	"github.com/uug-ai/doorbell/internal/config"
 	"github.com/uug-ai/doorbell/internal/google"
 	"github.com/uug-ai/doorbell/internal/heartbeat"
-	"github.com/uug-ai/doorbell/internal/nest"
+	"github.com/uug-ai/doorbell/internal/provider"
 	"github.com/uug-ai/doorbell/internal/upload"
 )
 
@@ -55,12 +57,14 @@ func main() {
 		err = login(ctx, os.Args[2:])
 	case "sdm-login":
 		err = sdmLogin(ctx, os.Args[2:])
+	case "ring-login":
+		err = ringLogin(ctx, os.Args[2:])
 	case "live-test":
 		err = liveTest(ctx, os.Args[2:])
 	case "version":
 		fmt.Println(version)
 	default:
-		fmt.Fprintf(os.Stderr, "usage: doorbell [run|list|login|sdm-login|live-test|version]\n")
+		fmt.Fprintf(os.Stderr, "usage: doorbell [run|list|login|sdm-login|ring-login|live-test|version]\n")
 		os.Exit(2)
 	}
 	if err != nil {
@@ -72,7 +76,7 @@ func main() {
 type setup struct {
 	cfg      config.Config
 	log      *slog.Logger
-	source   *agent.GoogleSource
+	source   provider.Provider
 	uploader upload.Uploader
 	store    *checkpoint.Store
 }
@@ -84,12 +88,9 @@ func load() (*setup, error) {
 	}
 	log := newLogger(cfg)
 
-	auth := google.NewAuth(cfg.GoogleEmail, cfg.GoogleMasterToken)
-	googleHTTP := upload.NewHTTPClient(false)
-	source := &agent.GoogleSource{
-		Auth: auth,
-		HTTP: googleHTTP,
-		Nest: &nest.Client{Tokens: agent.NestTokens{Auth: auth}, HTTP: googleHTTP},
+	source, err := newProvider(cfg, log)
+	if err != nil {
+		return nil, err
 	}
 
 	client := upload.NewHTTPClient(cfg.TLSInsecure)
@@ -141,11 +142,15 @@ func run(ctx context.Context) error {
 	if s.uploader != nil {
 		target = s.uploader.Target()
 	}
-	s.log.Info("doorbell agent started", "version", version, "google_account", cfg.GoogleEmail,
+	account := cfg.GoogleEmail
+	if cfg.Provider != config.ProviderNest {
+		account = ""
+	}
+	s.log.Info("doorbell agent started", "version", version, "provider", s.source.Name(), "google_account", account,
 		"target", target, "since", since, "lookback", cfg.Lookback, "poll", cfg.PollInterval)
 	ag := agent.New(cfg, s.source, s.uploader, s.store, sender, s.log)
 	if missing := cfg.LiveViewMissing(); len(missing) == 0 {
-		stop, err := startLiveView(ctx, cfg, ag, s.log)
+		stop, err := startLiveView(ctx, cfg, ag, s.source, s.log)
 		if err != nil {
 			return err
 		}
@@ -167,7 +172,7 @@ func list(ctx context.Context) error {
 		return err
 	}
 	if len(cams) == 0 {
-		fmt.Println("No Nest cameras or doorbells in this Google account.")
+		fmt.Printf("No cameras or doorbells in this %s account.\n", s.source.Name())
 		return nil
 	}
 	now := time.Now()

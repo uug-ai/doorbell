@@ -1,7 +1,8 @@
 // Package config reads the doorbell agent settings from the environment. Hub
 // and Vault settings use the Kerberos Agent's AGENT_* names, so an agent
-// configuration can be reused; the Google account is set with GOOGLE_* and
-// the agent's behaviour with DOORBELL_*.
+// configuration can be reused; DOORBELL_PROVIDER picks the camera vendor,
+// whose account is set with GOOGLE_* (Nest) or RING_* (Ring), and the
+// agent's behaviour is set with DOORBELL_*.
 package config
 
 import (
@@ -11,6 +12,19 @@ import (
 	"strings"
 	"time"
 )
+
+// Camera providers (DOORBELL_PROVIDER).
+const (
+	ProviderNest = "nest"
+	ProviderRing = "ring"
+)
+
+// Ring is the Ring account (an unofficial API, the one the Ring app uses).
+type Ring struct {
+	// RefreshToken comes from doorbell ring-login. Ring replaces it on every
+	// use; the agent keeps the newest one in its data directory.
+	RefreshToken string
+}
 
 // Cloud targets.
 const (
@@ -66,9 +80,9 @@ type MQTT struct {
 // Enabled tells whether live view is configured.
 func (s SDM) Enabled() bool { return s.ProjectID != "" }
 
-// Camera maps a Google camera (by name or Nest device ID) to a Hub device.
+// Camera maps a camera (by name or the provider's device ID) to a Hub device.
 type Camera struct {
-	Match string // camera name (case-insensitive) or Nest device ID
+	Match string // camera name (case-insensitive) or device ID
 	Key   string // Hub device key
 }
 
@@ -79,13 +93,18 @@ type Config struct {
 	DeviceName string
 	Cameras    []Camera
 
+	// Provider is the camera vendor: ProviderNest (default) or ProviderRing.
+	Provider string
+	Ring     Ring
+
 	GoogleEmail       string
 	GoogleMasterToken string
 
 	PollInterval      time.Duration
 	HeartbeatInterval time.Duration
 	// Lookback is how far back each poll lists events. Without a Nest
-	// subscription Google keeps 3 hours of event history.
+	// subscription Google keeps 3 hours of event history; Ring keeps clips
+	// only with a Ring Protect plan.
 	Lookback time.Duration
 	// Backlog: on first use of a target, skip events that started earlier
 	// than this; 0 forwards everything in the lookback window.
@@ -124,6 +143,8 @@ func Load(getenv func(string) string) (Config, error) {
 	c := Config{
 		DeviceKey:         env("AGENT_KEY", ""),
 		DeviceName:        env("AGENT_NAME", ""),
+		Provider:          strings.ToLower(env("DOORBELL_PROVIDER", ProviderNest)),
+		Ring:              Ring{RefreshToken: env("RING_REFRESH_TOKEN", "")},
 		GoogleEmail:       env("GOOGLE_EMAIL", ""),
 		GoogleMasterToken: env("GOOGLE_MASTER_TOKEN", ""),
 		DataDir:           env("DOORBELL_DATA_DIR", "data"),
@@ -170,14 +191,23 @@ func Load(getenv func(string) string) (Config, error) {
 	if c.DeviceKey == "" {
 		errs = append(errs, errors.New("AGENT_KEY is required"))
 	}
-	if c.GoogleEmail == "" {
-		errs = append(errs, errors.New("GOOGLE_EMAIL is required (the Google account of the Nest cameras)"))
-	}
-	if c.GoogleMasterToken == "" {
-		errs = append(errs, errors.New("GOOGLE_MASTER_TOKEN is required (get one with: doorbell login)"))
+	switch c.Provider {
+	case ProviderNest:
+		if c.GoogleEmail == "" {
+			errs = append(errs, errors.New("GOOGLE_EMAIL is required (the Google account of the Nest cameras)"))
+		}
+		if c.GoogleMasterToken == "" {
+			errs = append(errs, errors.New("GOOGLE_MASTER_TOKEN is required (get one with: doorbell login)"))
+		}
+	case ProviderRing:
+		if c.Ring.RefreshToken == "" {
+			errs = append(errs, errors.New("RING_REFRESH_TOKEN is required with DOORBELL_PROVIDER=ring (get one with: doorbell ring-login)"))
+		}
+	default:
+		errs = append(errs, fmt.Errorf("DOORBELL_PROVIDER: unsupported value %q (nest or ring)", c.Provider))
 	}
 
-	if c.SDM.Enabled() {
+	if c.Provider == ProviderNest && c.SDM.Enabled() {
 		for _, kv := range [][2]string{
 			{"GOOGLE_SDM_CLIENT_ID", c.SDM.ClientID},
 			{"GOOGLE_SDM_CLIENT_SECRET", c.SDM.ClientSecret},
@@ -273,7 +303,7 @@ func Load(getenv func(string) string) (Config, error) {
 // LiveViewMissing lists what live view still needs; empty when it can run.
 func (c Config) LiveViewMissing() []string {
 	var missing []string
-	if !c.SDM.Enabled() {
+	if c.Provider == ProviderNest && !c.SDM.Enabled() {
 		missing = append(missing, "GOOGLE_SDM_* (doorbell sdm-login)")
 	}
 	if c.MQTT.URI == "" {

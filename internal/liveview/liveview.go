@@ -1,8 +1,8 @@
 // Package liveview serves Hub's live view for the doorbell agent's cameras:
 // it takes viewers' WebRTC offers from Hub over MQTT (the Kerberos Agent's
-// request-hd-stream protocol), and passes each camera's Google stream on to
-// them through a live.Relay. The live view's record button records that
-// stream (see record.go).
+// request-hd-stream protocol), and passes each camera's stream, opened by
+// its provider, on to them through a live.Relay. The live view's record
+// button records that stream (see record.go).
 package liveview
 
 import (
@@ -10,14 +10,13 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"strings"
 	"sync"
 	"time"
 
 	"github.com/uug-ai/doorbell/internal/agent"
 	"github.com/uug-ai/doorbell/internal/hubmqtt"
 	"github.com/uug-ai/doorbell/internal/live"
-	"github.com/uug-ai/doorbell/internal/sdm"
+	"github.com/uug-ai/doorbell/internal/provider"
 )
 
 // Publisher sends a message to Hub; *hubmqtt.Client implements it.
@@ -25,15 +24,10 @@ type Publisher interface {
 	Publish(deviceID, action string, value map[string]any) error
 }
 
-// DeviceLister lists the SDM devices; *sdm.Client implements it.
-type DeviceLister interface {
-	Devices(ctx context.Context) ([]sdm.Device, error)
-}
-
 // Service routes Hub requests to one relay per camera.
 type Service struct {
-	Streamer  live.Streamer
-	Devices   DeviceLister
+	// Provider opens the cameras' live streams.
+	Provider  provider.LiveProvider
 	Cameras   func() []agent.Camera
 	Relay     live.RelayConfig
 	Log       *slog.Logger
@@ -42,8 +36,6 @@ type Service struct {
 	mu        sync.Mutex
 	publisher Publisher
 	relays    map[string]*live.Relay
-	sdmCache  []sdm.Device
-	sdmRead   time.Time
 
 	recordings   map[string]*manualRecording // by device key
 	closing      bool
@@ -153,7 +145,9 @@ func (s *Service) relay(cam agent.Camera) (*live.Relay, error) {
 	}
 	s.mu.Unlock()
 
-	device, err := s.sdmDevice(cam)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	opener, err := s.Provider.LiveStream(ctx, cam.Provider())
+	cancel()
 	if err != nil {
 		return nil, err
 	}
@@ -166,7 +160,9 @@ func (s *Service) relay(cam agent.Camera) (*live.Relay, error) {
 		// Close already stopped the relays (a recording was still starting).
 		return nil, errors.New("live view closed")
 	}
-	r, err := live.NewRelay(cam.Key, device.Name, s.Streamer, s, s.Relay, s.Log)
+	cfg := s.Relay
+	cfg.Battery = cfg.Battery || cam.Battery
+	r, err := live.NewRelay(cam.Key, opener, s, cfg, s.Log)
 	if err != nil {
 		return nil, err
 	}
@@ -176,51 +172,6 @@ func (s *Service) relay(cam agent.Camera) (*live.Relay, error) {
 	s.relays[cam.Key] = r
 	s.Log.Info("live view ready", "camera", cam.Label, "device_key", cam.Key)
 	return r, nil
-}
-
-// sdmDevice finds the SDM device of a camera: SDM and the home graph use
-// different IDs, so cameras are matched by name, or paired when there is
-// only one of each.
-func (s *Service) sdmDevice(cam agent.Camera) (sdm.Device, error) {
-	devices, err := s.sdmDevices()
-	if err != nil {
-		return sdm.Device{}, fmt.Errorf("list SDM devices: %w", err)
-	}
-	var webrtc []sdm.Device
-	for _, d := range devices {
-		if d.SupportsWebRTC() {
-			webrtc = append(webrtc, d)
-		}
-	}
-	for _, d := range webrtc {
-		if strings.EqualFold(strings.TrimSpace(d.Label), strings.TrimSpace(cam.Label)) {
-			return d, nil
-		}
-	}
-	if len(webrtc) == 1 && len(s.Cameras()) == 1 {
-		return webrtc[0], nil
-	}
-	return sdm.Device{}, fmt.Errorf("no SDM camera named %q streams WebRTC (check the cameras shared in doorbell sdm-login)", cam.Label)
-}
-
-func (s *Service) sdmDevices() ([]sdm.Device, error) {
-	s.mu.Lock()
-	if s.sdmCache != nil && time.Since(s.sdmRead) < 10*time.Minute {
-		d := s.sdmCache
-		s.mu.Unlock()
-		return d, nil
-	}
-	s.mu.Unlock()
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-	defer cancel()
-	devices, err := s.Devices.Devices(ctx)
-	if err != nil {
-		return nil, err
-	}
-	s.mu.Lock()
-	s.sdmCache, s.sdmRead = devices, time.Now()
-	s.mu.Unlock()
-	return devices, nil
 }
 
 // Close finishes the recordings and stops all relays.

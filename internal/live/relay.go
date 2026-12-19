@@ -16,16 +16,14 @@ import (
 	"github.com/pion/rtcp"
 	"github.com/pion/rtp"
 	"github.com/pion/webrtc/v4"
-
-	"github.com/uug-ai/doorbell/internal/sdm"
 )
 
-// ErrBackingOff is returned instead of asking Google for a stream while the
-// camera's last request was refused (see RelayConfig.RefusalBackoff).
+// ErrBackingOff is returned instead of asking the camera for a stream while
+// its last request was refused (see RelayConfig.RefusalBackoff).
 var ErrBackingOff = errors.New("the camera refused to stream, not asking again yet")
 
 // VideoSink records the camera's video: it gets every H.264 RTP packet
-// from Google, unchanged, while it is set (see Relay.StartRecording).
+// from the camera, unchanged, while it is set (see Relay.StartRecording).
 type VideoSink interface {
 	WriteVideoRTP(ssrc uint32, pkt *rtp.Packet)
 	// WaitingForKeyframe asks the relay to request a keyframe.
@@ -45,24 +43,27 @@ type Signaler interface {
 type RelayConfig struct {
 	ICEServers []webrtc.ICEServer
 	ForceTURN  bool
-	// IdleStop is how long the Google stream stays up after the last viewer
+	// IdleStop is how long the camera stream stays up after the last viewer
 	// left (a viewer who reloads gets the picture at once).
 	IdleStop time.Duration
 	// ViewerTimeout drops a viewer that did not connect in time.
 	ViewerTimeout time.Duration
-	// BatteryIdleStop replaces IdleStop for a battery doorbell (known once
-	// Google refused to extend its stream), so it sleeps again soon.
+	// BatteryIdleStop replaces IdleStop for a battery camera (Battery, or
+	// learned when its stream cannot be extended), so it sleeps again soon.
 	BatteryIdleStop time.Duration
-	// RefusalBackoff is how long the relay stops asking Google for the
+	// RefusalBackoff is how long the relay stops asking the vendor for the
 	// camera's stream after a refusal (asleep, saving power, rate limited):
 	// each request wakes the camera. It doubles with every refusal in a row,
 	// up to MaxRefusalBackoff, and resets once a stream opens.
 	RefusalBackoff    time.Duration
 	MaxRefusalBackoff time.Duration
+	// Battery marks a camera known to run on battery (the provider says
+	// so); otherwise the relay learns it from the stream (NoExtend).
+	Battery bool
 }
 
-// Codecs offered to viewers. Google sends H.264 (High profile on battery
-// doorbells) and Opus; the packets are passed on unchanged.
+// Codecs offered to viewers. Cameras send H.264 (High profile on Nest
+// battery doorbells) and Opus; the packets are passed on unchanged.
 var (
 	videoCodec = webrtc.RTPCodecCapability{
 		MimeType: webrtc.MimeTypeH264, ClockRate: 90000,
@@ -74,13 +75,12 @@ var (
 	}
 )
 
-// Relay passes one camera's Google stream on to Hub viewers and to a
-// recording. The Google stream opens with the first viewer (or recording)
+// Relay passes one camera's stream on to Hub viewers and to a
+// recording. The camera stream opens with the first viewer (or recording)
 // and closes IdleStop after the last viewer left and the recording stopped.
 type Relay struct {
 	key      string // Hub device key
-	device   string // SDM device resource name
-	streamer Streamer
+	opener   Opener // opens the camera's stream
 	signaler Signaler
 	cfg      RelayConfig
 	log      *slog.Logger
@@ -90,7 +90,7 @@ type Relay struct {
 	videoOut *output
 	audioOut *output
 
-	// Per Google stream: forwarding of video starts at its first keyframe;
+	// Per camera stream: forwarding of video starts at its first keyframe;
 	// until then viewers get the placeholder.
 	keyframe atomic.Bool
 	sink     atomic.Pointer[sinkBox]
@@ -98,7 +98,7 @@ type Relay struct {
 	stop     chan struct{}
 
 	mu        sync.Mutex
-	session   *Session
+	session   Upstream
 	opening   bool
 	viewers   map[string]*viewer
 	recording bool
@@ -107,7 +107,7 @@ type Relay struct {
 	lastPLI   time.Time
 	closed    bool
 
-	battery      bool          // Google cannot extend its streams
+	battery      bool          // its streams are capped and cannot be extended
 	backoff      time.Duration // current refusal backoff; 0: none
 	backoffUntil time.Time
 }
@@ -117,8 +117,8 @@ type viewer struct {
 	pc *webrtc.PeerConnection
 }
 
-// NewRelay prepares a relay for one camera.
-func NewRelay(key, device string, streamer Streamer, signaler Signaler, cfg RelayConfig, log *slog.Logger) (*Relay, error) {
+// NewRelay prepares a relay for one camera, whose stream opener opens.
+func NewRelay(key string, opener Opener, signaler Signaler, cfg RelayConfig, log *slog.Logger) (*Relay, error) {
 	if cfg.IdleStop <= 0 {
 		cfg.IdleStop = 20 * time.Second
 	}
@@ -143,11 +143,11 @@ func NewRelay(key, device string, streamer Streamer, signaler Signaler, cfg Rela
 		return nil, err
 	}
 	r := &Relay{
-		key: key, device: device, streamer: streamer, signaler: signaler, cfg: cfg,
+		key: key, opener: opener, signaler: signaler, cfg: cfg,
 		log: log.With("camera", key), video: video, audio: audio,
 		videoOut: newOutput(video, 3000), audioOut: newOutput(audio, 960),
 		viewers: map[string]*viewer{}, pending: map[string][]string{},
-		stop: make(chan struct{}),
+		stop: make(chan struct{}), battery: cfg.Battery,
 	}
 	go r.statsLoop()
 	return r, nil
@@ -203,7 +203,7 @@ func (r *Relay) HandleOffer(sessionID, offerBase64 string) error {
 		r.removeViewer(sessionID, err)
 		return err
 	}
-	r.ensureGoogle()
+	r.ensureStream()
 	time.AfterFunc(r.cfg.ViewerTimeout, func() {
 		if pc.ConnectionState() != webrtc.PeerConnectionStateConnected {
 			r.removeViewer(sessionID, errors.New("viewer did not connect in time"))
@@ -362,12 +362,12 @@ func (r *Relay) stopIfIdle() {
 	}
 	r.mu.Unlock()
 	r.keyframe.Store(false)
-	r.log.Info("no viewers left, stopping the Google stream")
+	r.log.Info("no viewers left, stopping the camera stream")
 	s.Close()
 }
 
-// ensureGoogle opens the Google stream if no one did yet.
-func (r *Relay) ensureGoogle() {
+// ensureStream opens the camera stream if no one did yet.
+func (r *Relay) ensureStream() {
 	r.mu.Lock()
 	if r.session != nil || r.opening || r.closed {
 		r.mu.Unlock()
@@ -382,18 +382,18 @@ func (r *Relay) ensureGoogle() {
 	r.mu.Unlock()
 	r.keyframe.Store(false)
 	go r.placeholderLoop()
-	go r.openGoogle()
+	go r.openStream()
 }
 
-func (r *Relay) openGoogle() {
+func (r *Relay) openStream() {
 	started := time.Now()
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	r.log.Info("opening the Google stream")
+	r.log.Info("opening the camera stream")
 	r.mu.Lock()
 	battery := r.battery
 	r.mu.Unlock()
-	s, err := OpenWith(ctx, r.streamer, r.device, r.forward, r.log, Options{NoExtend: battery})
+	s, err := r.opener.Open(ctx, r.forward, r.log, Options{NoExtend: battery})
 	if err == nil {
 		err = s.WaitConnected(ctx)
 		if err != nil {
@@ -409,20 +409,20 @@ func (r *Relay) openGoogle() {
 		}
 		retry := r.recording && !r.closed
 		wait := 5 * time.Second
-		if sdm.Refused(err) {
+		if Refused(err) {
 			// Asking again soon only wakes the camera: back off.
 			r.backoff = min(max(r.backoff*2, r.cfg.RefusalBackoff), r.cfg.MaxRefusalBackoff)
 			r.backoffUntil = time.Now().Add(r.backoff)
 			wait = r.backoff
 		}
 		r.mu.Unlock()
-		if sdm.Refused(err) {
+		if Refused(err) {
 			r.log.Warn("the camera refused to stream, backing off", "error", err, "retry_after", wait)
 		} else {
-			r.log.Warn("could not open the Google stream", "error", err, "retry", retry)
+			r.log.Warn("could not open the camera stream", "error", err, "retry", retry)
 		}
 		for _, id := range viewers {
-			r.removeViewer(id, fmt.Errorf("google stream: %w", err))
+			r.removeViewer(id, fmt.Errorf("camera stream: %w", err))
 		}
 		if retry {
 			// A recording has no viewer to ask again: retry until it stops.
@@ -431,7 +431,7 @@ func (r *Relay) openGoogle() {
 				still := r.recording && !r.closed
 				r.mu.Unlock()
 				if still {
-					r.ensureGoogle()
+					r.ensureStream()
 				}
 			})
 		}
@@ -445,16 +445,16 @@ func (r *Relay) openGoogle() {
 	r.session = s
 	r.backoff, r.backoffUntil = 0, time.Time{}
 	r.mu.Unlock()
-	r.log.Info("Google stream connected", "after", time.Since(started).Round(time.Millisecond))
+	r.log.Info("camera stream connected", "after", time.Since(started).Round(time.Millisecond))
 	go r.watch(s)
 	go r.keyframeLoop(s, started)
 }
 
-// watch reopens the Google stream when it fails while it is still needed.
-// A battery doorbell's stream that reached Google's limit is reopened only
+// watch reopens the camera stream when it fails while it is still needed.
+// A battery doorbell's stream that reached its time limit is reopened only
 // for a recording: its viewers are dropped and ask again themselves, so a
 // forgotten live view does not keep the doorbell awake.
-func (r *Relay) watch(s *Session) {
+func (r *Relay) watch(s Upstream) {
 	var err error
 	select {
 	case err = <-s.Failed():
@@ -480,9 +480,9 @@ func (r *Relay) watch(s *Session) {
 	r.keyframe.Store(false)
 	s.Close()
 	if limit {
-		r.log.Info("battery doorbell stream ended at Google's limit", "viewers", len(viewers), "reopen_for_recording", reopen)
+		r.log.Info("battery camera stream ended at its time limit", "viewers", len(viewers), "reopen_for_recording", reopen)
 	} else {
-		r.log.Warn("Google stream ended", "error", err, "viewers", len(viewers), "recording", reopen && len(viewers) == 0)
+		r.log.Warn("camera stream ended", "error", err, "viewers", len(viewers), "recording", reopen && len(viewers) == 0)
 	}
 	if limit && !reopen {
 		for _, id := range viewers {
@@ -492,14 +492,14 @@ func (r *Relay) watch(s *Session) {
 	}
 	if reopen {
 		time.Sleep(2 * time.Second)
-		r.ensureGoogle()
+		r.ensureStream()
 	}
 }
 
-// forward passes a Google track's packets on to the viewers. Video starts
+// forward passes a camera track's packets on to the viewers. Video starts
 // at the stream's first keyframe; earlier packets cannot be decoded.
 func (r *Relay) forward(t Track) {
-	r.log.Debug("Google track", "kind", t.Kind, "codec", t.Codec)
+	r.log.Debug("camera track", "kind", t.Kind, "codec", t.Codec)
 	source := t.Track
 	go func() {
 		for {
@@ -541,13 +541,13 @@ func (r *Relay) idleStop() time.Duration {
 	return r.cfg.IdleStop
 }
 
-// inUse tells whether the Google stream is needed; r.mu must be held.
+// inUse tells whether the camera stream is needed; r.mu must be held.
 func (r *Relay) inUse() bool {
 	return len(r.viewers) > 0 || r.recording
 }
 
 // StartRecording passes the camera's video to sink until StopRecording,
-// opening the Google stream if no viewer did, and keeps it open without
+// opening the camera stream if no viewer did, and keeps it open without
 // viewers. One recording at a time: a new sink replaces the previous one.
 func (r *Relay) StartRecording(sink VideoSink) error {
 	r.mu.Lock()
@@ -568,12 +568,12 @@ func (r *Relay) StartRecording(sink VideoSink) error {
 	}
 	r.mu.Unlock()
 	r.log.Info("recording started")
-	r.ensureGoogle()
+	r.ensureStream()
 	go r.recordKeyframes(sink)
 	return nil
 }
 
-// StopRecording stops passing video to sink; the Google stream stops
+// StopRecording stops passing video to sink; the camera stream stops
 // IdleStop later when no viewer is left. It does nothing when sink is no
 // longer the current one: a recording that already replaced it keeps going.
 func (r *Relay) StopRecording(sink VideoSink) {
@@ -611,7 +611,7 @@ func (r *Relay) recordKeyframes(sink VideoSink) {
 	}
 }
 
-// placeholderLoop sends the placeholder frame to viewers until Google's
+// placeholderLoop sends the placeholder frame to viewers until the camera's
 // first keyframe arrives, so the player shows a picture while the doorbell
 // wakes up.
 func (r *Relay) placeholderLoop() {
@@ -639,7 +639,7 @@ func (r *Relay) placeholderLoop() {
 
 // keyframeLoop asks the camera for a keyframe every second until one
 // arrives; a battery doorbell may otherwise send its first one late.
-func (r *Relay) keyframeLoop(s *Session, started time.Time) {
+func (r *Relay) keyframeLoop(s Upstream, started time.Time) {
 	for i := 0; i < 15; i++ {
 		if r.keyframe.Load() {
 			r.log.Info("first picture from the camera", "after", time.Since(started).Round(time.Millisecond))
@@ -659,7 +659,7 @@ func (r *Relay) keyframeLoop(s *Session, started time.Time) {
 	}
 }
 
-// statsLoop logs what came from Google every 10 s while someone watches.
+// statsLoop logs what came from the camera every 10 s while someone watches.
 func (r *Relay) statsLoop() {
 	tick := time.NewTicker(10 * time.Second)
 	defer tick.Stop()
@@ -677,7 +677,7 @@ func (r *Relay) statsLoop() {
 	}
 }
 
-// Close drops all viewers and stops the Google stream.
+// Close drops all viewers and stops the camera stream.
 func (r *Relay) Close() {
 	r.mu.Lock()
 	if !r.closed {

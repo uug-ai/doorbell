@@ -44,7 +44,7 @@ func TestRelayServesViewer(t *testing.T) {
 	cam := &camera{expires: 5 * time.Minute}
 	h := &hub{answers: map[string]string{}, candidates: map[string][]string{}, got: make(chan struct{}, 4)}
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
-	r, err := NewRelay("front-door", "enterprises/p/devices/d", cam, h, RelayConfig{IdleStop: 300 * time.Millisecond}, log)
+	r, err := NewRelay("front-door", SDMOpener{Streamer: cam, Device: "enterprises/p/devices/d"}, h, RelayConfig{IdleStop: 300 * time.Millisecond}, log)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -181,7 +181,7 @@ func TestRelayRecordsWithoutViewers(t *testing.T) {
 	cam := &camera{expires: 5 * time.Minute}
 	h := &hub{answers: map[string]string{}, candidates: map[string][]string{}, got: make(chan struct{}, 4)}
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
-	r, err := NewRelay("front-door", "enterprises/p/devices/d", cam, h, RelayConfig{IdleStop: 200 * time.Millisecond}, log)
+	r, err := NewRelay("front-door", SDMOpener{Streamer: cam, Device: "enterprises/p/devices/d"}, h, RelayConfig{IdleStop: 200 * time.Millisecond}, log)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -241,7 +241,7 @@ func TestRelayStopRecordingIgnoresReplacedSink(t *testing.T) {
 	cam := &camera{expires: 5 * time.Minute}
 	h := &hub{answers: map[string]string{}, candidates: map[string][]string{}, got: make(chan struct{}, 4)}
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
-	r, err := NewRelay("front-door", "enterprises/p/devices/d", cam, h, RelayConfig{IdleStop: 200 * time.Millisecond}, log)
+	r, err := NewRelay("front-door", SDMOpener{Streamer: cam, Device: "enterprises/p/devices/d"}, h, RelayConfig{IdleStop: 200 * time.Millisecond}, log)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -302,7 +302,7 @@ func TestRelayBacksOffAfterRefusal(t *testing.T) {
 	cam := &camera{expires: 5 * time.Minute, refuse: &sdm.StatusError{Status: 400, Body: `{"error":{"code":400,"message":"The camera is not available for streaming."}}`}}
 	h := &hub{answers: map[string]string{}, candidates: map[string][]string{}, got: make(chan struct{}, 8)}
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
-	r, err := NewRelay("front-door", "enterprises/p/devices/d", cam, h, RelayConfig{RefusalBackoff: 400 * time.Millisecond, MaxRefusalBackoff: time.Second}, log)
+	r, err := NewRelay("front-door", SDMOpener{Streamer: cam, Device: "enterprises/p/devices/d"}, h, RelayConfig{RefusalBackoff: 400 * time.Millisecond, MaxRefusalBackoff: time.Second}, log)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -361,7 +361,7 @@ func TestRelayBatteryStreamIsNotReopenedForViewers(t *testing.T) {
 	cam := &camera{expires: 400 * time.Millisecond}
 	h := &hub{answers: map[string]string{}, candidates: map[string][]string{}, got: make(chan struct{}, 8)}
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
-	r, err := NewRelay("front-door", "enterprises/p/devices/d", cam, h, RelayConfig{}, log)
+	r, err := NewRelay("front-door", SDMOpener{Streamer: cam, Device: "enterprises/p/devices/d"}, h, RelayConfig{}, log)
 	if err != nil {
 		t.Fatal(err)
 	}
