@@ -14,8 +14,19 @@ import (
 	"time"
 
 	"github.com/pion/rtcp"
+	"github.com/pion/rtp"
 	"github.com/pion/webrtc/v4"
 )
+
+// VideoSink records the camera's video: it gets every H.264 RTP packet
+// from Google, unchanged, while it is set (see Relay.StartRecording).
+type VideoSink interface {
+	WriteVideoRTP(ssrc uint32, pkt *rtp.Packet)
+	// WaitingForKeyframe asks the relay to request a keyframe.
+	WaitingForKeyframe() bool
+}
+
+type sinkBox struct{ VideoSink }
 
 // Signaler sends a viewer's answer and the agent's ICE candidates back to
 // Hub (receive-hd-answer, receive-hd-candidates).
@@ -48,8 +59,9 @@ var (
 	}
 )
 
-// Relay passes one camera's Google stream on to Hub viewers. The Google
-// stream opens with the first viewer and closes IdleStop after the last.
+// Relay passes one camera's Google stream on to Hub viewers and to a
+// recording. The Google stream opens with the first viewer (or recording)
+// and closes IdleStop after the last viewer left and the recording stopped.
 type Relay struct {
 	key      string // Hub device key
 	device   string // SDM device resource name
@@ -66,6 +78,7 @@ type Relay struct {
 	// Per Google stream: forwarding of video starts at its first keyframe;
 	// until then viewers get the placeholder.
 	keyframe atomic.Bool
+	sink     atomic.Pointer[sinkBox]
 	stats    struct{ videoPackets, videoBytes, keyframes, audioPackets atomic.Int64 }
 	stop     chan struct{}
 
@@ -73,6 +86,7 @@ type Relay struct {
 	session   *Session
 	opening   bool
 	viewers   map[string]*viewer
+	recording bool
 	pending   map[string][]string // candidates that arrived before the offer
 	idleTimer *time.Timer
 	lastPLI   time.Time
@@ -289,7 +303,7 @@ func (r *Relay) removeViewer(id string, reason error) {
 	}
 	delete(r.viewers, id)
 	left := len(r.viewers)
-	if left == 0 && !r.closed && r.idleTimer == nil {
+	if left == 0 && !r.recording && !r.closed && r.idleTimer == nil {
 		r.idleTimer = time.AfterFunc(r.cfg.IdleStop, r.stopIfIdle)
 	}
 	r.mu.Unlock()
@@ -304,7 +318,7 @@ func (r *Relay) removeViewer(id string, reason error) {
 func (r *Relay) stopIfIdle() {
 	r.mu.Lock()
 	r.idleTimer = nil
-	if len(r.viewers) > 0 || r.session == nil {
+	if r.inUse() || r.session == nil {
 		r.mu.Unlock()
 		return
 	}
@@ -350,14 +364,26 @@ func (r *Relay) openGoogle() {
 		for id := range r.viewers {
 			viewers = append(viewers, id)
 		}
+		retry := r.recording && !r.closed
 		r.mu.Unlock()
-		r.log.Warn("could not open the Google stream", "error", err)
+		r.log.Warn("could not open the Google stream", "error", err, "retry", retry)
 		for _, id := range viewers {
 			r.removeViewer(id, fmt.Errorf("google stream: %w", err))
 		}
+		if retry {
+			// A recording has no viewer to ask again: retry until it stops.
+			time.AfterFunc(5*time.Second, func() {
+				r.mu.Lock()
+				still := r.recording && !r.closed
+				r.mu.Unlock()
+				if still {
+					r.ensureGoogle()
+				}
+			})
+		}
 		return
 	}
-	if r.closed || len(r.viewers) == 0 {
+	if r.closed || !r.inUse() {
 		r.mu.Unlock()
 		s.Close()
 		return
@@ -369,7 +395,7 @@ func (r *Relay) openGoogle() {
 	go r.keyframeLoop(s, started)
 }
 
-// watch reopens the Google stream when it fails while viewers are left.
+// watch reopens the Google stream when it fails while it is still needed.
 func (r *Relay) watch(s *Session) {
 	var err error
 	select {
@@ -384,11 +410,12 @@ func (r *Relay) watch(s *Session) {
 	}
 	r.session = nil
 	viewers := len(r.viewers)
+	reopen := r.inUse()
 	r.mu.Unlock()
 	r.keyframe.Store(false)
 	s.Close()
-	r.log.Warn("Google stream ended", "error", err, "viewers", viewers)
-	if viewers > 0 {
+	r.log.Warn("Google stream ended", "error", err, "viewers", viewers, "recording", reopen && viewers == 0)
+	if reopen {
 		time.Sleep(2 * time.Second)
 		r.ensureGoogle()
 	}
@@ -413,6 +440,9 @@ func (r *Relay) forward(t Track) {
 					r.stats.keyframes.Add(1)
 					r.keyframe.Store(true)
 				}
+				if sink := r.sink.Load(); sink != nil {
+					sink.WriteVideoRTP(uint32(source.SSRC()), pkt)
+				}
 				if !r.keyframe.Load() {
 					continue
 				}
@@ -425,6 +455,70 @@ func (r *Relay) forward(t Track) {
 			}
 		}
 	}()
+}
+
+// inUse tells whether the Google stream is needed; r.mu must be held.
+func (r *Relay) inUse() bool {
+	return len(r.viewers) > 0 || r.recording
+}
+
+// StartRecording passes the camera's video to sink until StopRecording,
+// opening the Google stream if no viewer did, and keeps it open without
+// viewers. One recording at a time: a new sink replaces the previous one.
+func (r *Relay) StartRecording(sink VideoSink) error {
+	r.mu.Lock()
+	if r.closed {
+		r.mu.Unlock()
+		return errors.New("relay closed")
+	}
+	r.recording = true
+	r.sink.Store(&sinkBox{sink})
+	if r.idleTimer != nil {
+		r.idleTimer.Stop()
+		r.idleTimer = nil
+	}
+	r.mu.Unlock()
+	r.log.Info("recording started")
+	r.ensureGoogle()
+	go r.recordKeyframes(sink)
+	return nil
+}
+
+// StopRecording stops passing video to the sink; the Google stream stops
+// IdleStop later when no viewer is left.
+func (r *Relay) StopRecording() {
+	r.mu.Lock()
+	if !r.recording {
+		r.mu.Unlock()
+		return
+	}
+	r.recording = false
+	r.sink.Store(nil)
+	if len(r.viewers) == 0 && !r.closed && r.idleTimer == nil {
+		r.idleTimer = time.AfterFunc(r.cfg.IdleStop, r.stopIfIdle)
+	}
+	r.mu.Unlock()
+	r.log.Info("recording stopped")
+}
+
+// recordKeyframes asks the camera for a keyframe whenever the recording
+// waits for one (at its start, after a lost packet), at most once a second.
+func (r *Relay) recordKeyframes(sink VideoSink) {
+	tick := time.NewTicker(time.Second)
+	defer tick.Stop()
+	for {
+		if b := r.sink.Load(); b == nil || b.VideoSink != sink {
+			return
+		}
+		if sink.WaitingForKeyframe() {
+			r.requestKeyframe()
+		}
+		select {
+		case <-r.stop:
+			return
+		case <-tick.C:
+		}
+	}
 }
 
 // placeholderLoop sends the placeholder frame to viewers until Google's

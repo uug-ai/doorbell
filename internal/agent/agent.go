@@ -349,7 +349,7 @@ func (a *Agent) forward(ctx context.Context, cam Camera, pending []nest.Event) e
 		local := filepath.Join(dir, name)
 		duration, err := a.prepare(ctx, cam, ev, local, log)
 		if err == nil {
-			err = a.deliver(ctx, cam, ev, name, local, duration, log)
+			err = a.deliver(ctx, cam, ev.Start, name, local, duration, log)
 		}
 		if err == nil {
 			continue
@@ -408,9 +408,18 @@ func (a *Agent) prepare(ctx context.Context, cam Camera, ev nest.Event, local st
 	return result.Duration, nil
 }
 
+// DeliverRecording uploads a recording made from the live view's record
+// button (or keeps it on disk without a target), like an event clip. It is
+// named <unix ms>-<device key>.mp4 too.
+func (a *Agent) DeliverRecording(ctx context.Context, cam Camera, local string, start time.Time, duration time.Duration) error {
+	name := filepath.Base(local)
+	log := a.log.With("camera", cam.Label, "file", name, "source", "live view")
+	return a.deliver(ctx, cam, start, name, local, duration, log)
+}
+
 // deliver uploads a prepared clip (or keeps it on disk without a target) and
 // checkpoints it.
-func (a *Agent) deliver(ctx context.Context, cam Camera, ev nest.Event, name, local string, duration time.Duration, log *slog.Logger) error {
+func (a *Agent) deliver(ctx context.Context, cam Camera, start time.Time, name, local string, duration time.Duration, log *slog.Logger) error {
 	if a.uploader == nil {
 		if err := a.store.MarkDone(name, time.Now()); err != nil {
 			return &stageError{"checkpoint", err}
@@ -424,7 +433,7 @@ func (a *Agent) deliver(ctx context.Context, cam Camera, ev nest.Event, name, lo
 		FileName:   name,
 		DeviceKey:  cam.Key,
 		DeviceName: cam.Name,
-		Timestamp:  ev.Start,
+		Timestamp:  start,
 		Duration:   duration,
 	})
 	if err != nil {
