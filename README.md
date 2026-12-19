@@ -142,6 +142,18 @@ unchanged, keyframe requests go back to the camera, and the stream stops 20 s
 after the last viewer leaves. Hub shows it in HD mode (WebRTC); SD mode
 (snapshots) is not served.
 
+The live view's record button works too, like the Kerberos Agent's manual
+recording. Hub's viewer publishes `record` (start, a keep-alive every 15 s,
+stop); the agent keeps the camera's Google stream open for it, with or
+without viewers, writes the H.264 packets to a fragmented, video-only MP4 in
+`data/recordings/`, and answers `recording` (true/false) so the viewer shows
+the REC badge. A recording starts at the camera's next keyframe; after a lost
+packet it skips to the next keyframe rather than store a broken picture. It
+stops when the viewer stops it, 45 s after the viewer's last keep-alive (page
+closed), after 5 minutes, or when no picture arrives within 45 s. The file,
+named `<unix ms>-<device key>.mp4` after its first frame, is then uploaded
+like an event clip, with retries; what cannot be uploaded stays on disk.
+
 | Request | Use |
 |---|---|
 | `nestservices.google.com/partnerconnections/<project>/auth` | one-time consent → authorization code |
@@ -158,7 +170,8 @@ internal/google      sign-in (master token, access tokens) and home graph
 internal/nest        event manifest and clip download
 internal/sdm         official SDM API: OAuth, devices, WebRTC stream commands
 internal/live        WebRTC session to a camera (Pion), relay to viewers
-internal/liveview    Hub live view requests → relay per camera
+internal/liveview    Hub live view requests → relay per camera; record button
+internal/record      live H.264 RTP → fragmented MP4
 internal/hubmqtt     the Kerberos Agent's MQTT protocol with Hub
 internal/mp4         remux to fragmented MP4, duration
 internal/upload      tus and legacy uploads to Vault and Hub
