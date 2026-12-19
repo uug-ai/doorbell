@@ -1,8 +1,9 @@
-// Package live opens a WebRTC live stream to a Nest camera through the SDM
-// API and receives its media with Pion. The agent sits between Google and
-// the viewer: Google only accepts offers in its own shape (audio, video and
-// a data channel, all candidates gathered), which a Hub viewer's offer is
-// not, so the agent terminates Google's stream and passes the media on.
+// Package live relays a camera's live WebRTC stream to Hub viewers. The
+// agent sits between the camera's cloud and the viewer: vendors only accept
+// offers in their own shape, which a Hub viewer's offer is not, so the agent
+// terminates the camera's stream (an Upstream, opened by a provider's
+// Opener) and passes the media on. This file also opens Nest streams through
+// Google's SDM API (SDMOpener).
 package live
 
 import (
@@ -20,6 +21,52 @@ import (
 	"github.com/uug-ai/doorbell/internal/sdm"
 )
 
+// Upstream is a camera's live stream into a relay.
+type Upstream interface {
+	// WaitConnected blocks until media can flow, the connection fails, or
+	// ctx ends.
+	WaitConnected(ctx context.Context) error
+	// RequestKeyframe asks the camera for a full frame.
+	RequestKeyframe()
+	// Failed reports the stream's end while it was in use: a connection
+	// failure, or ErrStreamLimit for a battery camera's capped stream.
+	Failed() <-chan error
+	// Done is closed once the stream is closed.
+	Done() <-chan struct{}
+	// NoExtend reports a battery camera, whose streams are capped: the relay
+	// then lets it sleep soon after the last viewer.
+	NoExtend() bool
+	Close()
+}
+
+// Opener opens a camera's live stream; onTrack is called for every track
+// the camera sends.
+type Opener interface {
+	Open(ctx context.Context, onTrack func(Track), log *slog.Logger, opts Options) (Upstream, error)
+}
+
+// ErrRefused marks a vendor's refusal to stream for now (camera asleep,
+// rate limited): the relay backs off instead of asking again at once.
+// Providers wrap it.
+var ErrRefused = errors.New("the camera refused to stream")
+
+// Refused reports a refusal to stream: ErrRefused, or Google's own answers
+// (see sdm.Refused).
+func Refused(err error) bool {
+	return errors.Is(err, ErrRefused) || sdm.Refused(err)
+}
+
+// SDMOpener opens a Nest camera's stream through the SDM API.
+type SDMOpener struct {
+	Streamer Streamer
+	Device   string // SDM device resource name
+}
+
+// Open implements Opener.
+func (o SDMOpener) Open(ctx context.Context, onTrack func(Track), log *slog.Logger, opts Options) (Upstream, error) {
+	return OpenWith(ctx, o.Streamer, o.Device, onTrack, log, opts)
+}
+
 // Streamer opens and extends WebRTC streams; *sdm.Client implements it.
 type Streamer interface {
 	GenerateWebRTCStream(ctx context.Context, device, offerSDP string) (sdm.Stream, error)
@@ -27,7 +74,7 @@ type Streamer interface {
 	StopWebRTCStream(ctx context.Context, device, mediaSessionID string) error
 }
 
-// Track is a remote track Google sends.
+// Track is a remote track the camera sends.
 type Track struct {
 	Kind  string // audio or video
 	Codec string // MIME type, e.g. video/H264
@@ -175,9 +222,9 @@ func (s *Session) RequestKeyframe() {
 	}
 }
 
-// ErrStreamLimit ends a battery doorbell's stream: Google cannot extend it
-// past its five minutes.
-var ErrStreamLimit = errors.New("battery doorbell stream reached Google's limit")
+// ErrStreamLimit ends a battery camera's stream at the vendor's limit
+// (Google cannot extend it past its five minutes).
+var ErrStreamLimit = errors.New("battery camera stream reached its time limit")
 
 // Options adjust a stream.
 type Options struct {

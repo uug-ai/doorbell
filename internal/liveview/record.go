@@ -19,7 +19,7 @@ import (
 // RecordingConfig sets up the live view's record button, which works like
 // the Kerberos Agent's manual recording: Hub's viewer publishes `record`
 // (start, a keep-alive every 15 s, stop) and the agent answers `recording`
-// (true/false) so the viewer shows the REC badge. The camera's Google stream
+// (true/false) so the viewer shows the REC badge. The camera's live stream
 // is recorded to a fragmented MP4 and delivered like an event clip.
 type RecordingConfig struct {
 	// Dir is where recordings are written; empty turns recording off.
