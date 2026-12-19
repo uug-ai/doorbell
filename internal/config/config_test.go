@@ -60,3 +60,29 @@ func TestLoadSDM(t *testing.T) {
 		t.Fatalf("%+v %v", c.SDM, err)
 	}
 }
+
+func TestLoadProvider(t *testing.T) {
+	c, err := Load(getenv(map[string]string{"AGENT_KEY": "home", "GOOGLE_EMAIL": "me@example.com", "GOOGLE_MASTER_TOKEN": "x"}))
+	if err != nil || c.Provider != ProviderNest {
+		t.Fatalf("default provider: %q %v", c.Provider, err)
+	}
+
+	// Ring needs no Google account, and live view no SDM project.
+	c, err = Load(getenv(map[string]string{"AGENT_KEY": "home", "DOORBELL_PROVIDER": "Ring", "RING_REFRESH_TOKEN": "rt",
+		"AGENT_MQTT_URI": "wss://mq", "AGENT_HUB_KEY": "k"}))
+	if err != nil || c.Provider != ProviderRing || c.Ring.RefreshToken != "rt" {
+		t.Fatalf("ring: %+v %v", c, err)
+	}
+	if missing := c.LiveViewMissing(); len(missing) != 0 {
+		t.Fatalf("ring live view missing %v", missing)
+	}
+
+	_, err = Load(getenv(map[string]string{"AGENT_KEY": "home", "DOORBELL_PROVIDER": "ring"}))
+	if err == nil || !strings.Contains(err.Error(), "RING_REFRESH_TOKEN") || strings.Contains(err.Error(), "GOOGLE_EMAIL") {
+		t.Fatalf("ring without token: %v", err)
+	}
+	_, err = Load(getenv(map[string]string{"AGENT_KEY": "home", "DOORBELL_PROVIDER": "arlo"}))
+	if err == nil || !strings.Contains(err.Error(), "DOORBELL_PROVIDER") {
+		t.Fatalf("unknown provider: %v", err)
+	}
+}
