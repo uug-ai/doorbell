@@ -207,6 +207,8 @@ licensed projects worked out:
 
 - [gpsoauth](https://github.com/simon-weber/gpsoauth), Simon Weber: master
   token login and access tokens
+- [glocaltokens](https://github.com/leikoilja/glocaltokens), Ilja Leiko: the
+  Google Home graph request
 - [google-nest-telegram-sync](https://github.com/TamirMa/google-nest-telegram-sync),
   TamirMa: the Nest event manifest and clip endpoints
 
