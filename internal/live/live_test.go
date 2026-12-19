@@ -2,6 +2,7 @@ package live
 
 import (
 	"context"
+	"errors"
 	"io"
 	"log/slog"
 	"strings"
@@ -50,12 +51,26 @@ type camera struct {
 	track   *webrtc.TrackLocalStaticSample
 	calls   []string
 	expires time.Duration
+	// refuse, when set, is Google's answer to GenerateWebRtcStream;
+	// extendErr its answer to ExtendWebRtcStream.
+	refuse    error
+	extendErr error
+}
+
+func (c *camera) generates() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return strings.Count(strings.Join(c.calls, ","), "generate")
 }
 
 func (c *camera) GenerateWebRTCStream(ctx context.Context, device, offer string) (sdm.Stream, error) {
 	c.mu.Lock()
 	c.calls = append(c.calls, "generate")
+	refuse := c.refuse
 	c.mu.Unlock()
+	if refuse != nil {
+		return sdm.Stream{}, refuse
+	}
 	pc, err := webrtc.NewPeerConnection(webrtc.Configuration{})
 	if err != nil {
 		return sdm.Stream{}, err
@@ -95,6 +110,9 @@ func (c *camera) ExtendWebRTCStream(ctx context.Context, device, id string) (sdm
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.calls = append(c.calls, "extend "+id)
+	if c.extendErr != nil {
+		return sdm.Stream{}, c.extendErr
+	}
 	return sdm.Stream{MediaSessionID: "m2", ExpiresAt: time.Now().Add(time.Hour)}, nil
 }
 
@@ -163,5 +181,58 @@ func TestOpenReceivesVideoExtendsAndStops(t *testing.T) {
 	defer cam.mu.Unlock()
 	if strings.Join(cam.calls, ",") != "generate,extend m1,stop m2" {
 		t.Fatalf("calls %v", cam.calls)
+	}
+}
+
+func TestSessionWithoutExtendEndsAtLimit(t *testing.T) {
+	cam := &camera{expires: 300 * time.Millisecond}
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	s, err := OpenWith(ctx, cam, "enterprises/p/devices/d", nil, log, Options{NoExtend: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	select {
+	case err := <-s.Failed():
+		if !errors.Is(err, ErrStreamLimit) {
+			t.Fatalf("err %v, want ErrStreamLimit", err)
+		}
+	case <-ctx.Done():
+		t.Fatal("stream did not end at its expiry")
+	}
+	cam.mu.Lock()
+	defer cam.mu.Unlock()
+	if strings.Contains(strings.Join(cam.calls, ","), "extend") {
+		t.Fatalf("battery stream extended: %v", cam.calls)
+	}
+}
+
+func TestSessionLearnsItCannotExtend(t *testing.T) {
+	cam := &camera{
+		expires:   30*time.Second + 200*time.Millisecond,
+		extendErr: &sdm.StatusError{Status: 400, Body: `{"error":{"code":400,"message":"Command sdm.devices.commands.CameraLiveStream.ExtendWebRtcStream is not supported for battery-powered doorbell.","status":"FAILED_PRECONDITION"}}`},
+	}
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	s, err := Open(ctx, cam, "enterprises/p/devices/d", nil, log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	deadline := time.Now().Add(5 * time.Second)
+	for !s.NoExtend() {
+		if time.Now().After(deadline) {
+			t.Fatal("did not learn the stream cannot be extended")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	// The refused extend is not a failure: the stream runs to its expiry.
+	select {
+	case err := <-s.Failed():
+		t.Fatalf("stream failed early: %v", err)
+	case <-time.After(500 * time.Millisecond):
 	}
 }

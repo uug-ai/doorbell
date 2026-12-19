@@ -21,6 +21,7 @@ import (
 	"github.com/uug-ai/doorbell/internal/hubmqtt"
 	"github.com/uug-ai/doorbell/internal/live"
 	"github.com/uug-ai/doorbell/internal/liveview"
+	"github.com/uug-ai/doorbell/internal/record"
 	"github.com/uug-ai/doorbell/internal/sdm"
 	"github.com/uug-ai/doorbell/internal/upload"
 )
@@ -237,6 +238,12 @@ func startLiveView(ctx context.Context, cfg config.Config, ag *agent.Agent, log 
 		Cameras:  ag.Cameras,
 		Relay:    live.RelayConfig{ICEServers: iceServers(cfg.MQTT), ForceTURN: cfg.MQTT.ForceTURN},
 		Log:      log,
+		Recording: liveview.RecordingConfig{
+			Dir: filepath.Join(cfg.DataDir, "recordings"),
+			Deliver: func(ctx context.Context, cam agent.Camera, f record.File) error {
+				return ag.DeliverRecording(ctx, cam, f.Path, f.Start, f.Duration)
+			},
+		},
 	}
 	var keys *hubmqtt.Keys
 	if cfg.MQTT.Encryption {

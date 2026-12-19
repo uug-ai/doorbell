@@ -140,6 +140,15 @@ type RequestHDStream struct {
 	Quality            string `json:"quality,omitempty"`
 }
 
+// RecordCommand is the value of the live view's record request: start
+// (Recording, not Heartbeat), keep alive (Recording and Heartbeat, every
+// 15 s while the viewer stays), or stop (not Recording).
+type RecordCommand struct {
+	Timestamp int64 `json:"timestamp"`
+	Recording bool  `json:"recording"`
+	Heartbeat bool  `json:"heartbeat"`
+}
+
 // HDCandidate is one trickled ICE candidate (receive-hd-candidates).
 type HDCandidate struct {
 	Timestamp int64  `json:"timestamp"`

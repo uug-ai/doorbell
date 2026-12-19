@@ -285,6 +285,27 @@ func (e *StatusError) Error() string {
 	return fmt.Sprintf("SDM API: %d %s", e.Status, e.Body)
 }
 
+// Refused reports whether Google declined to open a stream for now: the
+// camera cannot stream (a battery doorbell asleep or saving power: 400 "The
+// camera is not available for streaming.") or the project is rate limited
+// (429). Asking again right away only wakes the camera and spends quota.
+func Refused(err error) bool {
+	var se *StatusError
+	if !errors.As(err, &se) {
+		return false
+	}
+	return se.Status == http.StatusTooManyRequests ||
+		(se.Status == http.StatusBadRequest && strings.Contains(strings.ToLower(se.Body), "not available"))
+}
+
+// ExtendUnsupported reports Google's answer to ExtendWebRtcStream on a
+// battery doorbell, whose streams cannot be extended past five minutes.
+func ExtendUnsupported(err error) bool {
+	var se *StatusError
+	return errors.As(err, &se) && se.Status == http.StatusBadRequest &&
+		strings.Contains(strings.ToLower(se.Body), "not supported for battery")
+}
+
 func (c *Client) apiURL() string {
 	if c.APIURL != "" {
 		return strings.TrimRight(c.APIURL, "/")
