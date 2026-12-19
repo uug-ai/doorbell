@@ -1,6 +1,7 @@
 package record
 
 import (
+	"bytes"
 	"errors"
 	"io"
 	"log/slog"
@@ -9,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Eyevinn/mp4ff/avc"
 	mp4ff "github.com/Eyevinn/mp4ff/mp4"
 	"github.com/pion/rtp"
 	"github.com/pion/rtp/codecs"
@@ -236,5 +238,73 @@ func waitFor(t *testing.T, ok func() bool) {
 			t.Fatal("timed out")
 		}
 		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+// annexB joins NAL units with start codes.
+func annexB(nalus ...[]byte) []byte {
+	var b []byte
+	for _, n := range nalus {
+		b = append(append(b, 0, 0, 0, 1), n...)
+	}
+	return b
+}
+
+func sampleEntry(t *testing.T, f *mp4ff.File) string {
+	t.Helper()
+	return f.Init.Moov.Trak.Mdia.Minf.Stbl.Stsd.Children[0].Type()
+}
+
+// The init segment holds the first frame's parameter sets, as avc1 when
+// they never change and as avc3 (in-band parameter sets) when they do.
+func TestRecorderParameterSets(t *testing.T) {
+	key := keyframe(t)
+	nalus := avc.ExtractNalusFromByteStream(key)
+	changed := make([][]byte, len(nalus))
+	for i, n := range nalus {
+		changed[i] = n
+		if n[0]&0x1f == 8 { // a different PPS
+			changed[i] = append(append([]byte(nil), n...), 0x80)
+		}
+	}
+	for _, tc := range []struct {
+		name   string
+		second []byte
+		entry  string
+	}{
+		{"unchanged", key, "avc1"},
+		{"changed", annexB(changed...), "avc3"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "1-front.mp4")
+			r, err := New(path, quiet)
+			if err != nil {
+				t.Fatal(err)
+			}
+			s := newStream(1)
+			for i := 0; i < 60; i++ {
+				f := pFrame
+				switch i {
+				case 0:
+					f = key
+				case 30:
+					f = tc.second
+				}
+				feed(r, s, s.frame(f))
+			}
+			waitFor(t, r.HasKeyframe)
+			if _, err := r.Close(); err != nil {
+				t.Fatal(err)
+			}
+			f := decode(t, path)
+			if got := sampleEntry(t, f); got != tc.entry {
+				t.Fatalf("sample entry %s, want %s", got, tc.entry)
+			}
+			_, ppss := avc.GetParameterSetsFromByteStream(key)
+			avcC := f.Init.Moov.Trak.Mdia.Minf.Stbl.Stsd.Children[0].(*mp4ff.VisualSampleEntryBox).AvcC
+			if len(avcC.PPSnalus) != 1 || !bytes.Equal(avcC.PPSnalus[0], ppss[0]) {
+				t.Fatal("init segment does not hold the first frame's PPS")
+			}
+		})
 	}
 }

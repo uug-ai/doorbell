@@ -219,7 +219,7 @@ func TestRelayRecordsWithoutViewers(t *testing.T) {
 	}
 
 	// Recording stops: the stream stops IdleStop later.
-	r.StopRecording()
+	r.StopRecording(s)
 	deadline := time.Now().Add(10 * time.Second)
 	for time.Now().Before(deadline) {
 		cam.mu.Lock()
@@ -231,4 +231,35 @@ func TestRelayRecordsWithoutViewers(t *testing.T) {
 		time.Sleep(50 * time.Millisecond)
 	}
 	t.Fatalf("Google stream not stopped after the recording: %s", calls)
+}
+
+// A late StopRecording of a replaced recording must not stop the new one.
+func TestRelayStopRecordingIgnoresReplacedSink(t *testing.T) {
+	cam := &camera{expires: 5 * time.Minute}
+	h := &hub{answers: map[string]string{}, candidates: map[string][]string{}, got: make(chan struct{}, 4)}
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	r, err := NewRelay("front-door", "enterprises/p/devices/d", cam, h, RelayConfig{IdleStop: 200 * time.Millisecond}, log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+
+	old, current := &sink{packets: make(chan uint32, 1)}, &sink{packets: make(chan uint32, 1)}
+	if err := r.StartRecording(old); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.StartRecording(current); err != nil {
+		t.Fatal(err)
+	}
+	r.StopRecording(old)
+	r.mu.Lock()
+	recording := r.recording
+	r.mu.Unlock()
+	if b := r.sink.Load(); !recording || b == nil || b.VideoSink != current {
+		t.Fatalf("the current recording was stopped (recording=%v)", recording)
+	}
+	r.StopRecording(current)
+	if r.sink.Load() != nil {
+		t.Fatal("recording not stopped")
+	}
 }

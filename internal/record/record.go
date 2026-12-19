@@ -6,6 +6,7 @@ package record
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -74,6 +75,12 @@ type Recorder struct {
 	lastSeq  uint16
 	haveSeq  bool
 	err      error
+
+	// Owned by the writer goroutine: the parameter sets of the first frame,
+	// for the init segment, and whether later keyframes brought others (a
+	// resolution change).
+	initSPS, initPPS []byte
+	paramsChanged    bool
 
 	needKey atomic.Bool // drop frames until the next keyframe
 }
@@ -320,6 +327,11 @@ func (r *Recorder) endFrame() {
 			r.err = err
 			return
 		}
+	} else if !r.paramsChanged && (!bytes.Equal(r.sps, r.initSPS) || !bytes.Equal(r.pps, r.initPPS)) {
+		// The samples carry their parameter sets in-band, which avc1 does
+		// not allow players to rely on: the file is marked avc3 instead.
+		r.paramsChanged = true
+		r.log.Info("recording: the camera changed its video parameters")
 	}
 	data := make([]byte, 0, size)
 	for _, n := range au.nalus {
@@ -356,6 +368,7 @@ func (r *Recorder) closePending() {
 
 func (r *Recorder) begin(at time.Time) error {
 	r.start = at
+	r.initSPS, r.initPPS = r.sps, r.pps
 	r.started.Store(true)
 	r.log.Info("recording: first picture")
 	return nil
@@ -399,7 +412,13 @@ func (r *Recorder) finish() error {
 	init.Moov.Mvhd.Duration = r.decode // Vault reads the length from here
 	init.Moov.Mvex.AddChild(&mp4ff.MehdBox{FragmentDuration: int64(r.decode)})
 	trak := init.AddEmptyTrack(timescale, "video", "und")
-	if err := trak.SetAVCDescriptor("avc1", [][]byte{r.sps}, [][]byte{r.pps}, true); err != nil {
+	// Like the event clips, avc1 with the first frame's parameter sets;
+	// avc3 when they changed later, so players read them from the samples.
+	entry := "avc1"
+	if r.paramsChanged {
+		entry = "avc3"
+	}
+	if err := trak.SetAVCDescriptor(entry, [][]byte{r.initSPS}, [][]byte{r.initPPS}, true); err != nil {
 		return fmt.Errorf("video track: %w", err)
 	}
 

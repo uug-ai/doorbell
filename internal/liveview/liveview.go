@@ -7,6 +7,7 @@ package liveview
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"strings"
@@ -154,6 +155,10 @@ func (s *Service) relay(cam agent.Camera) (*live.Relay, error) {
 	defer s.mu.Unlock()
 	if r, ok := s.relays[cam.Key]; ok {
 		return r, nil
+	}
+	if s.closing {
+		// Close already stopped the relays (a recording was still starting).
+		return nil, errors.New("live view closed")
 	}
 	r, err := live.NewRelay(cam.Key, device.Name, s.Streamer, s, s.Relay, s.Log)
 	if err != nil {

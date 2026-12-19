@@ -484,11 +484,12 @@ func (r *Relay) StartRecording(sink VideoSink) error {
 	return nil
 }
 
-// StopRecording stops passing video to the sink; the Google stream stops
-// IdleStop later when no viewer is left.
-func (r *Relay) StopRecording() {
+// StopRecording stops passing video to sink; the Google stream stops
+// IdleStop later when no viewer is left. It does nothing when sink is no
+// longer the current one: a recording that already replaced it keeps going.
+func (r *Relay) StopRecording(sink VideoSink) {
 	r.mu.Lock()
-	if !r.recording {
+	if b := r.sink.Load(); !r.recording || b == nil || b.VideoSink != sink {
 		r.mu.Unlock()
 		return
 	}

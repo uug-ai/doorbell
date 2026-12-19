@@ -52,7 +52,7 @@ func (c RecordingConfig) withDefaults() RecordingConfig {
 // recordSource is what a recording needs from a camera's relay.
 type recordSource interface {
 	StartRecording(live.VideoSink) error
-	StopRecording()
+	StopRecording(live.VideoSink)
 }
 
 type manualRecording struct {
@@ -87,6 +87,10 @@ func (s *Service) handleRecord(cam agent.Camera, cmd hubmqtt.RecordCommand, log 
 			m.lastHeartbeat, m.heartbeatSeen = now, true
 		}
 		s.mu.Unlock()
+		if m == nil {
+			// The viewer still shows REC (it missed the stop): correct it.
+			s.publishRecording(cam.Key, false)
+		}
 	case cmd.Recording:
 		if m != nil {
 			m.lastHeartbeat = now
@@ -152,7 +156,7 @@ func (s *Service) startRecording(m *manualRecording) {
 	if s.recordings[m.cam.Key] != m {
 		// Stopped while starting.
 		s.mu.Unlock()
-		source.StopRecording()
+		source.StopRecording(rec)
 		_, _ = rec.Close()
 		return
 	}
@@ -225,7 +229,7 @@ func (s *Service) stopRecording(m *manualRecording, reason string) {
 
 // finishRecording writes the MP4 and delivers it, retrying a failed upload.
 func (s *Service) finishRecording(ctx context.Context, m *manualRecording, rec *record.Recorder, source recordSource) {
-	source.StopRecording()
+	source.StopRecording(rec)
 	f, err := rec.Close()
 	if errors.Is(err, record.ErrEmpty) {
 		m.log.Warn("nothing recorded: no picture from the camera")

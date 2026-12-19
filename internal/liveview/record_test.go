@@ -81,7 +81,7 @@ func (c *camera) StartRecording(sink live.VideoSink) error {
 	return nil
 }
 
-func (c *camera) StopRecording() {
+func (c *camera) StopRecording(live.VideoSink) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.stopped++
@@ -184,9 +184,10 @@ func TestRecordStopsWithoutKeepAlive(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("recording not delivered")
 	}
-	// A late keep-alive does not start a new recording.
+	// A late keep-alive does not start a new recording, and corrects a
+	// viewer that still shows REC.
 	record_(s, true, true)
-	time.Sleep(100 * time.Millisecond)
+	expect(t, h, "front recording false")
 	s.mu.Lock()
 	n := len(s.recordings)
 	s.mu.Unlock()
