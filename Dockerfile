@@ -4,7 +4,7 @@
 # State (checkpoint, downloads, upload resume state) lives in /data: mount a
 # volume there so it survives restarts.
 
-FROM golang:1.26.11-bookworm@sha256:dc40a13b61304647ed7e5d581d246b86413dfc29d63c6d018310feb93cd98fc0 AS builder
+FROM golang:1.26.12-bookworm@sha256:d82c8c8dab5c865232fec0667bc1d1e7796800739ec1cac0c9ba88dd744adeb0 AS builder
 
 ENV GOTOOLCHAIN=local
 
@@ -19,7 +19,7 @@ ARG TARGETOS=linux
 ARG TARGETARCH
 ARG VERSION=dev
 RUN --mount=type=cache,target=/root/.cache/go-build,sharing=locked \
-    test "$(go env GOVERSION)" = go1.26.11 && \
+    test "$(go env GOVERSION)" = go1.26.12 && \
     CGO_ENABLED=0 GOOS="${TARGETOS}" GOARCH="${TARGETARCH}" go build \
     -mod=readonly -trimpath -buildvcs=false \
     -tags timetzdata,netgo \
