@@ -112,6 +112,12 @@ func (s *Service) Handle(deviceID string, p hubmqtt.Payload) {
 				return
 			}
 			if err := relay.HandleOffer(req.SessionID, req.SessionDescription); err != nil {
+				if errors.Is(err, live.ErrBackingOff) {
+					// The viewer asks again every few seconds: answered
+					// without waking the camera, logged once per refusal.
+					log.Debug("live view request declined", "session", req.SessionID, "error", err)
+					return
+				}
 				log.Warn("could not answer live view request", "session", req.SessionID, "error", err)
 			}
 		}()

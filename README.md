@@ -142,6 +142,16 @@ unchanged, keyframe requests go back to the camera, and the stream stops 20 s
 after the last viewer leaves. Hub shows it in HD mode (WebRTC); SD mode
 (snapshots) is not served.
 
+Battery doorbells are treated with care, because every stream wakes the
+camera. Google refuses to extend their streams, so the agent learns this from
+the first refusal, stops asking, and lets the stream end after its five
+minutes; it then drops the viewers rather than open a new stream (only a
+running recording reopens it). Their stream stops 3 s after the last viewer
+leaves instead of 20 s. When Google answers that a camera is not available
+for streaming, or rate limits it (429), the agent leaves that camera alone
+for a minute, doubling up to 10 minutes while it keeps refusing; viewers that
+ask in the meantime are declined at once, without a call to Google.
+
 The live view's record button works too, like the Kerberos Agent's manual
 recording. Hub's viewer publishes `record` (start, a keep-alive every 15 s,
 stop); the agent keeps the camera's Google stream open for it, with or
@@ -197,8 +207,6 @@ licensed projects worked out:
 
 - [gpsoauth](https://github.com/simon-weber/gpsoauth), Simon Weber: master
   token login and access tokens
-- [glocaltokens](https://github.com/leikoilja/glocaltokens), Ilja Leiko: the
-  Google Home graph request
 - [google-nest-telegram-sync](https://github.com/TamirMa/google-nest-telegram-sync),
   TamirMa: the Nest event manifest and clip endpoints
 

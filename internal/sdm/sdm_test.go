@@ -3,6 +3,8 @@ package sdm
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -208,5 +210,31 @@ func TestClientCommands(t *testing.T) {
 	_, err = c.GenerateWebRTCStream(ctx, "enterprises/p/devices/nope", "v=0 offer")
 	if e, ok := err.(*StatusError); !ok || e.Status != http.StatusNotFound {
 		t.Fatalf("unknown device: %v", err)
+	}
+}
+
+func TestRefusedAndExtendUnsupported(t *testing.T) {
+	notAvailable := &StatusError{Status: 400, Body: `{"error":{"code":400,"message":"The camera is not available for streaming.","status":"FAILED_PRECONDITION"}}`}
+	limited := &StatusError{Status: 429, Body: `{"error":{"code":429,"message":"Rate limited for the GenerateWebRtcStream command."}}`}
+	battery := &StatusError{Status: 400, Body: `{"error":{"code":400,"message":"Command sdm.devices.commands.CameraLiveStream.ExtendWebRtcStream is not supported for battery-powered doorbell.","status":"FAILED_PRECONDITION"}}`}
+	other := &StatusError{Status: 400, Body: `{"error":{"code":400,"message":"Invalid offer"}}`}
+	wrapped := fmt.Errorf("open live stream: %w", notAvailable)
+	for _, c := range []struct {
+		err              error
+		refused, battery bool
+	}{
+		{notAvailable, true, false},
+		{wrapped, true, false},
+		{limited, true, false},
+		{battery, false, true},
+		{other, false, false},
+		{errors.New("network down"), false, false},
+	} {
+		if got := Refused(c.err); got != c.refused {
+			t.Errorf("Refused(%v) = %v", c.err, got)
+		}
+		if got := ExtendUnsupported(c.err); got != c.battery {
+			t.Errorf("ExtendUnsupported(%v) = %v", c.err, got)
+		}
 	}
 }
