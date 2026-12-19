@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/pion/rtp"
 	"github.com/pion/webrtc/v4"
 )
 
@@ -157,4 +158,77 @@ func TestDecodeSDPAndCandidate(t *testing.T) {
 	if _, ok := decodeCandidate(""); ok {
 		t.Error("empty candidate")
 	}
+}
+
+// sink stands in for a recording.
+type sink struct {
+	packets chan uint32
+}
+
+func (s *sink) WriteVideoRTP(ssrc uint32, pkt *rtp.Packet) {
+	select {
+	case s.packets <- ssrc:
+	default:
+	}
+}
+
+func (s *sink) WaitingForKeyframe() bool { return false }
+
+func TestRelayRecordsWithoutViewers(t *testing.T) {
+	cam := &camera{expires: 5 * time.Minute}
+	h := &hub{answers: map[string]string{}, candidates: map[string][]string{}, got: make(chan struct{}, 4)}
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	r, err := NewRelay("front-door", "enterprises/p/devices/d", cam, h, RelayConfig{IdleStop: 200 * time.Millisecond}, log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+
+	s := &sink{packets: make(chan uint32, 16)}
+	if err := r.StartRecording(s); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	// The recording alone opens the Google stream.
+	for cam.videoTrack() == nil && ctx.Err() == nil {
+		time.Sleep(20 * time.Millisecond)
+	}
+	go func() {
+		nal := []byte{0, 0, 0, 1, 0x65, 0x88, 0x84, 0x00}
+		for ctx.Err() == nil {
+			if tr := cam.videoTrack(); tr != nil {
+				_ = tr.WriteSample(mediaSample(nal))
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+	}()
+	select {
+	case <-s.packets:
+	case <-ctx.Done():
+		t.Fatal("recording received no video")
+	}
+
+	// No viewers, but recording: the stream stays up past IdleStop.
+	time.Sleep(600 * time.Millisecond)
+	cam.mu.Lock()
+	calls := strings.Join(cam.calls, ",")
+	cam.mu.Unlock()
+	if strings.Contains(calls, "stop") {
+		t.Fatalf("Google stream stopped while recording: %s", calls)
+	}
+
+	// Recording stops: the stream stops IdleStop later.
+	r.StopRecording()
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		cam.mu.Lock()
+		calls = strings.Join(cam.calls, ",")
+		cam.mu.Unlock()
+		if strings.HasSuffix(calls, "stop m1") {
+			return
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	t.Fatalf("Google stream not stopped after the recording: %s", calls)
 }
