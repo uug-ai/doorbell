@@ -1,7 +1,8 @@
 # doorbell
 
-Agent that forwards event clips from Google Nest doorbells and cameras to
-Kerberos Vault or Kerberos Hub.
+Agent that forwards event clips from Google Nest or Ring doorbells and
+cameras to Kerberos Vault or Kerberos Hub, and serves Hub's live view for
+them.
 
 Where the Kerberos Agent records an RTSP stream itself, this agent takes the
 clips Google already recorded for each event (doorbell press, person, motion)
@@ -15,6 +16,23 @@ finished clips, then forward them.
 > [google-nest-telegram-sync](https://github.com/TamirMa/google-nest-telegram-sync)
 > and Home Assistant's Google Home integration do. Google can change or block
 > them at any time, so treat this integration as best effort.
+
+## Camera providers
+
+The camera vendor is a plug-in, picked with `DOORBELL_PROVIDER`:
+
+| Provider | `DOORBELL_PROVIDER` | Sign in | Event clips | Live view |
+|---|---|---|---|---|
+| Google Nest | `nest` (default) | `doorbell login` (master token) | yes | with a Device Access project (`doorbell sdm-login`) |
+| Ring | `ring` | `doorbell ring-login` (refresh token) | yes, with a Ring Protect plan | yes |
+
+Everything else (Hub device keys, uploads, checkpoint, heartbeats, Hub live
+view and its record button) is shared. A provider implements
+`provider.Provider` in `internal/provider` (cameras, events, clip download)
+and, for live view, `provider.LiveProvider`, which opens a camera's WebRTC
+stream (`live.Opener`). The relay to Hub viewers, the recording and the
+battery backoff work the same for every provider. The sections below describe
+the Nest provider; see [Ring](#ring) for Ring.
 
 ## How it works
 
@@ -171,15 +189,69 @@ like an event clip, with retries; what cannot be uploaded stays on disk.
 | `GET smartdevicemanagement.googleapis.com/v1/enterprises/<project>/devices` | cameras and their live stream protocols |
 | `POST .../devices/<id>:executeCommand` | `GenerateWebRtcStream`, `ExtendWebRtcStream`, `StopWebRtcStream` |
 
+## Ring
+
+Ring has no public API for its own customers either. The Ring provider
+speaks the API the Ring app uses, as reverse engineered by
+[ring-client-api](https://github.com/dgreif/ring) and
+[go2rtc](https://github.com/AlexxIT/go2rtc) (`pkg/ring`). Ring can change or
+block it at any time.
+
+```sh
+go run ./cmd/doorbell ring-login >> .env.local   # email, password, then the 2FA code Ring sends
+echo DOORBELL_PROVIDER=ring >> .env.local
+set -a; . ./.env.local; set +a
+go run ./cmd/doorbell list
+go run ./cmd/doorbell live-test "Front Door"
+```
+
+- **Sign-in.** `ring-login` signs in once with the Ring account's email,
+  password and two-factor code, and prints `RING_REFRESH_TOKEN` (a token from
+  ring-client-api or go2rtc works too). Ring replaces the refresh token every
+  time it is used and the old one soon stops working, so the agent saves the
+  newest one in `data/ring-token.json` and uses it from then on; a new
+  `RING_REFRESH_TOKEN` in the environment wins over it. Give each agent its
+  own sign-in: two agents on one token log each other out.
+- **Cameras.** Every doorbell and camera of the account, also the ones shared
+  with it (`clients_api/ring_devices`), named like Nest cameras; the Ring
+  device id can be used in `DOORBELL_CAMERAS`.
+- **Events.** Each poll lists the camera's recordings of the lookback window
+  (`clients_api/video_search/history`) and forwards motion and ring events;
+  live views (kind `on_demand`) are left out. Ring keeps recordings only with
+  a Ring Protect plan. Clips are downloaded whole from the link Ring gives
+  (`clients_api/dings/<id>/recording`) and remuxed like Nest clips.
+- **Live view.** The agent opens Ring's signalling websocket with a ticket
+  (`clap/ticket/request/signalsocket`), sends a `live_view` offer, trickles
+  ICE candidates, applies Ring's answer and activates the session. Battery
+  models are handled like Nest battery doorbells: their stream stops 3 s after
+  the last viewer, and when Ring ends it the viewers are dropped rather than
+  the camera woken again.
+
+| Request | Use |
+|---|---|
+| `POST oauth.ring.com/oauth/token` | password + 2FA code → refresh token; refresh token → access token |
+| `POST api.ring.com/clients_api/session` | registers the agent (hardware id), every 12 hours |
+| `GET api.ring.com/clients_api/ring_devices` | doorbells and cameras |
+| `GET api.ring.com/clients_api/video_search/history` | recordings in a time range |
+| `GET api.ring.com/clients_api/dings/<id>/recording` | link to a recording's MP4 |
+| `POST prd-api-us.prd.rings.solutions/api/v1/clap/ticket/request/signalsocket` | live view ticket |
+| `wss://api.prod.signalling.ring.devices.a2z.com/ws` | live view signalling (`live_view`, `sdp`, `ice`, `activate_session`, `close`) |
+
+Event clips arrive with the poll, up to a minute after the event. Ring's push
+notifications (Firebase) would make that instant; they are not implemented.
+
 ## Layout
 
 ```
-cmd/doorbell         run, list, login, sdm-login, live-test, version
+cmd/doorbell         run, list, login, sdm-login, ring-login, live-test, version
+internal/provider    the camera provider interface (Provider, LiveProvider)
+internal/provider/nestcam  Google Nest provider
+internal/provider/ring     Ring provider: sign-in, devices, recordings, live view
 internal/agent       poll loop, camera mapping, heartbeats, download and upload
 internal/google      sign-in (master token, access tokens) and home graph
 internal/nest        event manifest and clip download
 internal/sdm         official SDM API: OAuth, devices, WebRTC stream commands
-internal/live        WebRTC session to a camera (Pion), relay to viewers
+internal/live        WebRTC relay to viewers (Pion); SDM stream for Nest
 internal/liveview    Hub live view requests → relay per camera; record button
 internal/record      live H.264 RTP → fragmented MP4
 internal/hubmqtt     the Kerberos Agent's MQTT protocol with Hub
@@ -190,7 +262,7 @@ internal/checkpoint  forwarded events per target
 internal/config      environment
 ```
 
-## Not affiliated with Google
+## Not affiliated with Google or Ring
 
 This is not an official Google integration. Event clips are read through the
 undocumented endpoints the Google Home app uses, signed in with a Google
@@ -198,7 +270,9 @@ master token; Google can change or block them at any time, and using them may
 not be covered by Google's terms. The master token gives access to the whole
 Google account: treat it as a password and prefer a separate Google account
 invited to the home. Live view uses Google's official Smart Device Management
-API.
+API. The same goes for Ring: the Ring provider uses the undocumented API of
+the Ring app, which Ring can change or block, and which its terms may not
+cover; the refresh token gives access to the Ring account.
 
 ## Credits
 
@@ -211,6 +285,13 @@ licensed projects worked out:
   Google Home graph request
 - [google-nest-telegram-sync](https://github.com/TamirMa/google-nest-telegram-sync),
   TamirMa: the Nest event manifest and clip endpoints
+
+The Ring provider follows the Ring protocol as documented by the code of:
+
+- [ring-client-api](https://github.com/dgreif/ring), Dusty Greif (MIT): Ring
+  sign-in, sessions, devices, recordings
+- [go2rtc](https://github.com/AlexxIT/go2rtc), Alexey Khit (MIT): Ring live
+  view signalling in Go
 
 ## License
 
