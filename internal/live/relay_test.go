@@ -3,6 +3,7 @@ package live
 import (
 	"context"
 	"encoding/base64"
+	"errors"
 	"io"
 	"log/slog"
 	"strings"
@@ -12,6 +13,8 @@ import (
 
 	"github.com/pion/rtp"
 	"github.com/pion/webrtc/v4"
+
+	"github.com/uug-ai/doorbell/internal/sdm"
 )
 
 // hub stands in for Hub's MQTT signaling and a browser viewer.
@@ -261,5 +264,129 @@ func TestRelayStopRecordingIgnoresReplacedSink(t *testing.T) {
 	r.StopRecording(current)
 	if r.sink.Load() != nil {
 		t.Fatal("recording not stopped")
+	}
+}
+
+// viewerOffer is a Hub viewer's offer, base64 encoded.
+func viewerOffer(t *testing.T) string {
+	t.Helper()
+	pc, err := webrtc.NewPeerConnection(webrtc.Configuration{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = pc.Close() })
+	for _, kind := range []webrtc.RTPCodecType{webrtc.RTPCodecTypeVideo, webrtc.RTPCodecTypeAudio} {
+		if _, err := pc.AddTransceiverFromKind(kind, webrtc.RTPTransceiverInit{Direction: webrtc.RTPTransceiverDirectionRecvonly}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	offer, _ := pc.CreateOffer(nil)
+	gathered := webrtc.GatheringCompletePromise(pc)
+	_ = pc.SetLocalDescription(offer)
+	<-gathered
+	return base64.StdEncoding.EncodeToString([]byte(pc.LocalDescription().SDP))
+}
+
+func waitUntil(t *testing.T, what string, ok func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for !ok() {
+		if time.Now().After(deadline) {
+			t.Fatal("timed out waiting for " + what)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func TestRelayBacksOffAfterRefusal(t *testing.T) {
+	cam := &camera{expires: 5 * time.Minute, refuse: &sdm.StatusError{Status: 400, Body: `{"error":{"code":400,"message":"The camera is not available for streaming."}}`}}
+	h := &hub{answers: map[string]string{}, candidates: map[string][]string{}, got: make(chan struct{}, 8)}
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	r, err := NewRelay("front-door", "enterprises/p/devices/d", cam, h, RelayConfig{RefusalBackoff: 400 * time.Millisecond, MaxRefusalBackoff: time.Second}, log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+
+	if err := r.HandleOffer("s1", viewerOffer(t)); err != nil {
+		t.Fatal(err)
+	}
+	waitUntil(t, "the viewer to be dropped", func() bool { return cam.generates() == 1 && r.Viewers() == 0 })
+
+	// The viewer asks again at once: declined without asking Google.
+	if err := r.HandleOffer("s2", viewerOffer(t)); !errors.Is(err, ErrBackingOff) {
+		t.Fatalf("err %v, want ErrBackingOff", err)
+	}
+	if err := r.StartRecording(&sink{packets: make(chan uint32, 1)}); !errors.Is(err, ErrBackingOff) {
+		t.Fatalf("recording err %v, want ErrBackingOff", err)
+	}
+	if n := cam.generates(); n != 1 {
+		t.Fatalf("asked Google %d times during the backoff", n)
+	}
+
+	// After the backoff it asks again; refused again, the backoff doubles.
+	time.Sleep(450 * time.Millisecond)
+	if err := r.HandleOffer("s3", viewerOffer(t)); err != nil {
+		t.Fatal(err)
+	}
+	waitUntil(t, "the second refusal", func() bool { return cam.generates() == 2 && r.Viewers() == 0 })
+	r.mu.Lock()
+	backoff := r.backoff
+	r.mu.Unlock()
+	if backoff != 800*time.Millisecond {
+		t.Fatalf("backoff %s, want 800ms", backoff)
+	}
+
+	// The camera wakes up: a stream opens and the backoff resets.
+	cam.mu.Lock()
+	cam.refuse = nil
+	cam.mu.Unlock()
+	time.Sleep(850 * time.Millisecond)
+	if err := r.HandleOffer("s4", viewerOffer(t)); err != nil {
+		t.Fatal(err)
+	}
+	waitUntil(t, "the stream", func() bool {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		return r.session != nil
+	})
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.backoff != 0 || !r.backoffUntil.IsZero() {
+		t.Fatalf("backoff not reset: %s until %s", r.backoff, r.backoffUntil)
+	}
+}
+
+func TestRelayBatteryStreamIsNotReopenedForViewers(t *testing.T) {
+	cam := &camera{expires: 400 * time.Millisecond}
+	h := &hub{answers: map[string]string{}, candidates: map[string][]string{}, got: make(chan struct{}, 8)}
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	r, err := NewRelay("front-door", "enterprises/p/devices/d", cam, h, RelayConfig{}, log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	r.mu.Lock()
+	r.battery = true // learned from an earlier stream
+	r.mu.Unlock()
+	if d := func() time.Duration { r.mu.Lock(); defer r.mu.Unlock(); return r.idleStop() }(); d != 3*time.Second {
+		t.Fatalf("battery idle stop %s", d)
+	}
+
+	if err := r.HandleOffer("s1", viewerOffer(t)); err != nil {
+		t.Fatal(err)
+	}
+	// The stream reaches its limit: the viewer is dropped, nothing reopens.
+	waitUntil(t, "the stream to end", func() bool {
+		cam.mu.Lock()
+		defer cam.mu.Unlock()
+		return strings.HasSuffix(strings.Join(cam.calls, ","), "stop m1")
+	})
+	waitUntil(t, "the viewer to be dropped", func() bool { return r.Viewers() == 0 })
+	time.Sleep(2500 * time.Millisecond)
+	cam.mu.Lock()
+	defer cam.mu.Unlock()
+	if calls := strings.Join(cam.calls, ","); calls != "generate,stop m1" {
+		t.Fatalf("calls %s, want one stream and no extend or reopen", calls)
 	}
 }

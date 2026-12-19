@@ -46,6 +46,7 @@ type Session struct {
 	expires   time.Time
 
 	videoSSRC atomic.Uint32
+	noExtend  atomic.Bool // a battery doorbell: Google cannot extend its streams
 
 	connected chan struct{}
 	failed    chan error
@@ -93,6 +94,11 @@ func Offer(ctx context.Context, pc *webrtc.PeerConnection) (string, error) {
 // onTrack is called for every track Google sends; read its RTP packets
 // until the track ends. The stream is extended until Close.
 func Open(ctx context.Context, streamer Streamer, device string, onTrack func(Track), log *slog.Logger) (*Session, error) {
+	return OpenWith(ctx, streamer, device, onTrack, log, Options{})
+}
+
+// OpenWith is Open with options.
+func OpenWith(ctx context.Context, streamer Streamer, device string, onTrack func(Track), log *slog.Logger, opts Options) (*Session, error) {
 	pc, err := webrtc.NewPeerConnection(webrtc.Configuration{
 		ICEServers: []webrtc.ICEServer{{URLs: []string{"stun:stun.l.google.com:19302"}}},
 	})
@@ -104,6 +110,7 @@ func Open(ctx context.Context, streamer Streamer, device string, onTrack func(Tr
 		connected: make(chan struct{}), failed: make(chan error, 1), done: make(chan struct{}),
 		closedCh: make(chan struct{}),
 	}
+	s.noExtend.Store(opts.NoExtend)
 	pc.OnTrack(func(t *webrtc.TrackRemote, _ *webrtc.RTPReceiver) {
 		if t.Kind() == webrtc.RTPCodecTypeVideo {
 			s.videoSSRC.Store(uint32(t.SSRC()))
@@ -168,19 +175,40 @@ func (s *Session) RequestKeyframe() {
 	}
 }
 
+// ErrStreamLimit ends a battery doorbell's stream: Google cannot extend it
+// past its five minutes.
+var ErrStreamLimit = errors.New("battery doorbell stream reached Google's limit")
+
+// Options adjust a stream.
+type Options struct {
+	// NoExtend skips ExtendWebRtcStream (a battery doorbell): the stream
+	// ends with ErrStreamLimit when it expires.
+	NoExtend bool
+}
+
+// NoExtend reports whether the stream cannot be extended: asked for in
+// Options, or learned from Google's answer (a battery doorbell).
+func (s *Session) NoExtend() bool { return s.noExtend.Load() }
+
 // Failed reports a connection failure after the stream started.
 func (s *Session) Failed() <-chan error { return s.failed }
 
 // Done is closed once the session is closed.
 func (s *Session) Done() <-chan struct{} { return s.closedCh }
 
-// keepAlive extends the stream 30 seconds before Google would end it.
+// keepAlive extends the stream 30 seconds before Google would end it. A
+// battery doorbell's stream cannot be extended: it fails with
+// ErrStreamLimit when it expires, and the camera can go back to sleep.
 func (s *Session) keepAlive(ctx context.Context) {
 	defer close(s.done)
 	for {
 		s.mu.Lock()
 		expires := s.expires
 		s.mu.Unlock()
+		if s.noExtend.Load() {
+			s.endAtExpiry(ctx, expires)
+			return
+		}
 		wait := time.Until(expires) - 30*time.Second
 		if expires.IsZero() || wait < 0 {
 			wait = 4 * time.Minute
@@ -198,6 +226,11 @@ func (s *Session) keepAlive(ctx context.Context) {
 			if ctx.Err() != nil {
 				return
 			}
+			if sdm.ExtendUnsupported(err) {
+				s.log.Info("battery doorbell: its live stream cannot be extended, it ends at expiry", "expires", expires)
+				s.noExtend.Store(true)
+				continue
+			}
 			s.log.Warn("could not extend live stream", "error", err)
 			select {
 			case s.failed <- fmt.Errorf("extend live stream: %w", err):
@@ -212,6 +245,23 @@ func (s *Session) keepAlive(ctx context.Context) {
 		s.expires = stream.ExpiresAt
 		s.mu.Unlock()
 		s.log.Debug("live stream extended", "expires", stream.ExpiresAt)
+	}
+}
+
+// endAtExpiry reports ErrStreamLimit once the stream expires.
+func (s *Session) endAtExpiry(ctx context.Context, expires time.Time) {
+	wait := time.Until(expires)
+	if expires.IsZero() {
+		wait = 5 * time.Minute
+	}
+	select {
+	case <-ctx.Done():
+		return
+	case <-time.After(max(wait, 0)):
+	}
+	select {
+	case s.failed <- ErrStreamLimit:
+	default:
 	}
 }
 
