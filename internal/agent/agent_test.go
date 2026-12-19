@@ -13,30 +13,27 @@ import (
 
 	"github.com/uug-ai/doorbell/internal/checkpoint"
 	"github.com/uug-ai/doorbell/internal/config"
-	"github.com/uug-ai/doorbell/internal/google"
 	"github.com/uug-ai/doorbell/internal/heartbeat"
 	"github.com/uug-ai/doorbell/internal/mp4"
-	"github.com/uug-ai/doorbell/internal/nest"
+	"github.com/uug-ai/doorbell/internal/provider"
 	"github.com/uug-ai/doorbell/internal/upload"
 )
 
-const cameraTrait = "action.devices.traits.CameraStream"
-
-func nestCam(id, name string) google.Device {
-	return google.Device{ID: id, Name: name, Model: "Nest Doorbell (battery)", Traits: []string{cameraTrait}}
+func nestCam(id, name string) provider.Camera {
+	return provider.Camera{ID: id, Name: name, Model: "Nest Doorbell (battery)", Battery: true}
 }
 
 func TestCameras(t *testing.T) {
-	light := google.Device{ID: "l1", Name: "Hall", Model: "Hue", Traits: []string{"action.devices.traits.OnOff"}}
-	other := google.Device{ID: "x1", Name: "Porch", Model: "Arlo", Traits: []string{cameraTrait}}
-
-	one := Cameras([]google.Device{light, nestCam("AVP1", "Front door"), other}, config.Config{DeviceKey: "home", DeviceName: "Doorbell"})
-	if len(one) != 1 || one[0].Key != "home" || one[0].Name != "Doorbell" || one[0].Label != "Front door" {
+	one := Cameras([]provider.Camera{nestCam("AVP1", "Front door")}, config.Config{DeviceKey: "home", DeviceName: "Doorbell"})
+	if len(one) != 1 || one[0].Key != "home" || one[0].Name != "Doorbell" || one[0].Label != "Front door" || !one[0].Battery {
 		t.Fatalf("single camera: %+v", one)
+	}
+	if p := one[0].Provider(); p.ID != "AVP1" || p.Name != "Front door" || !p.Battery {
+		t.Fatalf("provider camera: %+v", p)
 	}
 
 	cfg := config.Config{DeviceKey: "home", Cameras: []config.Camera{{Match: "front door", Key: "fd"}, {Match: "AVP3", Key: "-"}}}
-	several := Cameras([]google.Device{nestCam("AVP1", "Front door"), nestCam("AVP2", "Back Garden!"), nestCam("AVP3", "Garage"), nestCam("AVPXYZ123456", "")}, cfg)
+	several := Cameras([]provider.Camera{nestCam("AVP1", "Front door"), nestCam("AVP2", "Back Garden!"), nestCam("AVP3", "Garage"), nestCam("AVPXYZ123456", "")}, cfg)
 	want := []string{"fd", "home-back-garden", "", "home-123456"}
 	if len(several) != len(want) {
 		t.Fatalf("%+v", several)
@@ -54,8 +51,10 @@ func TestCameras(t *testing.T) {
 
 func TestPending(t *testing.T) {
 	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
-	ev := func(ago, dur time.Duration) nest.Event { return nest.Event{Start: now.Add(-ago), Duration: dur} }
-	events := []nest.Event{
+	ev := func(ago, dur time.Duration) provider.Event {
+		return provider.Event{Start: now.Add(-ago), Duration: dur}
+	}
+	events := []provider.Event{
 		ev(10*time.Minute, 20*time.Second),          // done
 		ev(30*time.Minute, 10*time.Second),          // pending
 		ev(5*time.Hour, 10*time.Second),             // before backlog
@@ -77,23 +76,26 @@ func TestPending(t *testing.T) {
 // fakeSource serves a fixed camera list and events; downloads copy the MP4
 // test fixture.
 type fakeSource struct {
-	devices     []google.Device
-	events      map[string][]nest.Event
+	devices     []provider.Camera
+	events      map[string][]provider.Event
 	devicesErr  error
 	mu          sync.Mutex
 	downloads   []string
 	failOnStart time.Time
 }
 
-func (f *fakeSource) Devices(context.Context) ([]google.Device, error) {
+func (f *fakeSource) Name() string { return "fake" }
+
+func (f *fakeSource) Cameras(context.Context) ([]provider.Camera, error) {
 	return f.devices, f.devicesErr
 }
 
-func (f *fakeSource) Events(_ context.Context, id string, _, _ time.Time) ([]nest.Event, error) {
+func (f *fakeSource) Events(_ context.Context, id string, _, _ time.Time) ([]provider.Event, error) {
 	return f.events[id], nil
 }
 
-func (f *fakeSource) Download(_ context.Context, id string, start, end time.Time, dst string) (int64, error) {
+func (f *fakeSource) Download(_ context.Context, id string, ev provider.Event, end time.Time, dst string) (int64, error) {
+	start := ev.Start
 	f.mu.Lock()
 	f.downloads = append(f.downloads, id+"@"+start.Format(time.RFC3339))
 	f.mu.Unlock()
@@ -130,7 +132,7 @@ func (u *fakeUploader) Upload(_ context.Context, rec upload.Recording) error {
 	return nil
 }
 
-func newTestAgent(t *testing.T, src Source, up upload.Uploader, now time.Time) (*Agent, *checkpoint.Store) {
+func newTestAgent(t *testing.T, src provider.Provider, up upload.Uploader, now time.Time) (*Agent, *checkpoint.Store) {
 	t.Helper()
 	dir := t.TempDir()
 	cfg := config.Config{
@@ -149,13 +151,13 @@ func newTestAgent(t *testing.T, src Source, up upload.Uploader, now time.Time) (
 
 func TestPollForwardsFinishedEvents(t *testing.T) {
 	now := time.Now().UTC().Truncate(time.Millisecond)
-	first := nest.Event{Start: now.Add(-20 * time.Minute), Duration: 15 * time.Second}
-	failing := nest.Event{Start: now.Add(-10 * time.Minute), Duration: 5 * time.Second}
-	second := nest.Event{Start: now.Add(-5 * time.Minute), Duration: 8 * time.Second}
-	running := nest.Event{Start: now.Add(-10 * time.Second), Duration: 5 * time.Second}
+	first := provider.Event{Start: now.Add(-20 * time.Minute), Duration: 15 * time.Second}
+	failing := provider.Event{Start: now.Add(-10 * time.Minute), Duration: 5 * time.Second}
+	second := provider.Event{Start: now.Add(-5 * time.Minute), Duration: 8 * time.Second}
+	running := provider.Event{Start: now.Add(-10 * time.Second), Duration: 5 * time.Second}
 	src := &fakeSource{
-		devices:     []google.Device{nestCam("AVP1", "Front door"), nestCam("AVP2", "Garden")},
-		events:      map[string][]nest.Event{"AVP1": {second, running, first, failing}, "AVP2": nil},
+		devices:     []provider.Camera{nestCam("AVP1", "Front door"), nestCam("AVP2", "Garden")},
+		events:      map[string][]provider.Event{"AVP1": {second, running, first, failing}, "AVP2": nil},
 		failOnStart: failing.Start,
 	}
 	up := &fakeUploader{}
@@ -199,8 +201,8 @@ func TestPollForwardsFinishedEvents(t *testing.T) {
 func TestPollStopsOnUploadFailure(t *testing.T) {
 	now := time.Now().UTC()
 	src := &fakeSource{
-		devices: []google.Device{nestCam("AVP1", "Front door")},
-		events: map[string][]nest.Event{"AVP1": {
+		devices: []provider.Camera{nestCam("AVP1", "Front door")},
+		events: map[string][]provider.Event{"AVP1": {
 			{Start: now.Add(-20 * time.Minute), Duration: time.Second},
 			{Start: now.Add(-10 * time.Minute), Duration: time.Second},
 		}},
@@ -229,8 +231,8 @@ func TestPollWithoutGoogle(t *testing.T) {
 func TestPrune(t *testing.T) {
 	now := time.Now()
 	a, store := newTestAgent(t, &fakeSource{}, nil, now)
-	old := RecordingName(nest.Event{Start: now.Add(-5 * time.Hour)}, "home")
-	recent := RecordingName(nest.Event{Start: now.Add(-2 * time.Hour)}, "home")
+	old := RecordingName(provider.Event{Start: now.Add(-5 * time.Hour)}, "home")
+	recent := RecordingName(provider.Event{Start: now.Add(-2 * time.Hour)}, "home")
 	for _, n := range []string{old, recent, "garbage"} {
 		if err := store.MarkDone(n, now); err != nil {
 			t.Fatal(err)

@@ -8,35 +8,35 @@ import (
 	"time"
 
 	"github.com/uug-ai/doorbell/internal/config"
-	"github.com/uug-ai/doorbell/internal/google"
-	"github.com/uug-ai/doorbell/internal/nest"
+	"github.com/uug-ai/doorbell/internal/provider"
 )
 
-// Camera is a Nest camera or doorbell and the Hub device its clips go to.
+// Camera is a camera or doorbell of the provider and the Hub device its
+// clips go to.
 type Camera struct {
-	ID    string // Nest device ID
-	Label string // name in the Google Home app
-	Model string
-	Key   string // Hub device key; empty: skipped
-	Name  string // Hub device name
+	ID      string // the provider's device ID
+	Label   string // name in the vendor's app
+	Model   string
+	Battery bool
+	Key     string // Hub device key; empty: skipped
+	Name    string // Hub device name
+}
+
+// Provider returns the provider's view of the camera.
+func (c Camera) Provider() provider.Camera {
+	return provider.Camera{ID: c.ID, Name: c.Label, Model: c.Model, Battery: c.Battery}
 }
 
 // skipKey in DOORBELL_CAMERAS leaves a camera out.
 const skipKey = "-"
 
-// Cameras picks the Nest cameras from the home graph and names their Hub
-// devices: DOORBELL_CAMERAS maps a camera by name or ID; otherwise the only
-// camera is AGENT_KEY, and with several each is AGENT_KEY-<camera name>.
-func Cameras(devices []google.Device, cfg config.Config) []Camera {
-	var nestCams []google.Device
-	for _, d := range devices {
-		if d.IsNestCamera() {
-			nestCams = append(nestCams, d)
-		}
-	}
-	out := make([]Camera, 0, len(nestCams))
-	for _, d := range nestCams {
-		c := Camera{ID: d.ID, Label: d.Name, Model: d.Model, Name: d.Name}
+// Cameras names the Hub devices of the provider's cameras: DOORBELL_CAMERAS
+// maps a camera by name or ID; otherwise the only camera is AGENT_KEY, and
+// with several each is AGENT_KEY-<camera name>.
+func Cameras(cams []provider.Camera, cfg config.Config) []Camera {
+	out := make([]Camera, 0, len(cams))
+	for _, d := range cams {
+		c := Camera{ID: d.ID, Label: d.Name, Model: d.Model, Battery: d.Battery, Name: d.Name}
 		if c.Name == "" {
 			c.Name = d.Model
 		}
@@ -53,7 +53,7 @@ func Cameras(devices []google.Device, cfg config.Config) []Camera {
 		case mapped:
 			// A key chosen in DOORBELL_CAMERAS is also the name Hub shows.
 			c.Name = c.Key
-		case len(nestCams) == 1:
+		case len(cams) == 1:
 			c.Key = cfg.DeviceKey
 			if cfg.DeviceName != "" {
 				c.Name = cfg.DeviceName
@@ -85,7 +85,7 @@ func lastN(s string, n int) string {
 
 // RecordingName names a clip like an agent recording: <unix ms>-<device key>.mp4.
 // It also keys the checkpoint.
-func RecordingName(ev nest.Event, deviceKey string) string {
+func RecordingName(ev provider.Event, deviceKey string) string {
 	return fmt.Sprintf("%d-%s.mp4", ev.Start.UnixMilli(), deviceKey)
 }
 
@@ -99,8 +99,8 @@ type Filter struct {
 }
 
 // Pending returns the finished events not forwarded yet, oldest first.
-func Pending(events []nest.Event, f Filter) []nest.Event {
-	var out []nest.Event
+func Pending(events []provider.Event, f Filter) []provider.Event {
+	var out []provider.Event
 	for _, ev := range events {
 		switch {
 		case !f.Since.IsZero() && ev.Start.Before(f.Since):

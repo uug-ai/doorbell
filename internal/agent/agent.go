@@ -1,7 +1,7 @@
-// Package agent runs the doorbell agent: it reads the Nest cameras of a
-// Google account, lists their recorded events, and forwards each finished
-// event's clip to Vault or Hub, the way the Kerberos Agent uploads its own
-// recordings.
+// Package agent runs the doorbell agent: it reads the cameras of a vendor
+// account (a provider: Google Nest or Ring), lists their recorded events,
+// and forwards each finished event's clip to Vault or Hub, the way the
+// Kerberos Agent uploads its own recordings.
 package agent
 
 import (
@@ -9,7 +9,6 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"net/http"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -19,52 +18,16 @@ import (
 
 	"github.com/uug-ai/doorbell/internal/checkpoint"
 	"github.com/uug-ai/doorbell/internal/config"
-	"github.com/uug-ai/doorbell/internal/google"
 	"github.com/uug-ai/doorbell/internal/heartbeat"
 	"github.com/uug-ai/doorbell/internal/mp4"
-	"github.com/uug-ai/doorbell/internal/nest"
+	"github.com/uug-ai/doorbell/internal/provider"
 	"github.com/uug-ai/doorbell/internal/upload"
 )
 
-// Source is the Google side: the camera list and the cameras' events and clips.
-type Source interface {
-	Devices(ctx context.Context) ([]google.Device, error)
-	Events(ctx context.Context, deviceID string, start, end time.Time) ([]nest.Event, error)
-	Download(ctx context.Context, deviceID string, start, end time.Time, dst string) (int64, error)
-}
-
-// GoogleSource is the Source for a real Google account.
-type GoogleSource struct {
-	Auth *google.Auth
-	HTTP *http.Client // HTTP/2 capable, for the home graph and the camera frontend
-	Nest *nest.Client
-}
-
-func (g *GoogleSource) Devices(ctx context.Context) ([]google.Device, error) {
-	return g.Auth.HomeGraph(ctx, g.HTTP)
-}
-
-func (g *GoogleSource) Events(ctx context.Context, id string, start, end time.Time) ([]nest.Event, error) {
-	return g.Nest.Events(ctx, id, start, end)
-}
-
-func (g *GoogleSource) Download(ctx context.Context, id string, start, end time.Time, dst string) (int64, error) {
-	return g.Nest.Download(ctx, id, start, end, dst)
-}
-
-// NestTokens adapts Auth to nest.TokenSource.
-type NestTokens struct{ Auth *google.Auth }
-
-func (t NestTokens) NestToken(ctx context.Context) (string, error) {
-	return t.Auth.AccessToken(ctx, google.ScopeNest)
-}
-
-func (t NestTokens) InvalidateNestToken() { t.Auth.Invalidate(google.ScopeNest) }
-
-// Agent forwards the event clips of the account's Nest cameras.
+// Agent forwards the event clips of the account's cameras.
 type Agent struct {
 	cfg        config.Config
-	source     Source
+	source     provider.Provider
 	uploader   upload.Uploader // nil: keep clips on disk only
 	store      *checkpoint.Store
 	heartbeats *heartbeat.Sender
@@ -80,7 +43,7 @@ type Agent struct {
 }
 
 // New builds an agent; uploader may be nil for local-only mode.
-func New(cfg config.Config, source Source, uploader upload.Uploader, store *checkpoint.Store, heartbeats *heartbeat.Sender, log *slog.Logger) *Agent {
+func New(cfg config.Config, source provider.Provider, uploader upload.Uploader, store *checkpoint.Store, heartbeats *heartbeat.Sender, log *slog.Logger) *Agent {
 	return &Agent{cfg: cfg, source: source, uploader: uploader, store: store, heartbeats: heartbeats, log: log, now: time.Now}
 }
 
@@ -113,13 +76,13 @@ func (a *Agent) LoadCameras(ctx context.Context) ([]Camera, error) {
 	if cams := a.cameras.Load(); cams != nil && a.now().Sub(a.camerasAt) < a.cfg.HomeGraphRefresh {
 		return *cams, nil
 	}
-	devices, err := a.source.Devices(ctx)
+	devices, err := a.source.Cameras(ctx)
 	if err != nil {
 		if cams := a.cameras.Load(); cams != nil {
 			a.log.Warn("could not refresh the camera list, keeping the previous one", "error", err)
 			return *cams, nil
 		}
-		return nil, fmt.Errorf("read the cameras of the Google account: %w", err)
+		return nil, fmt.Errorf("read the cameras of the %s account: %w", a.source.Name(), err)
 	}
 	cams := Cameras(devices, a.cfg)
 	previous := a.cameras.Load()
@@ -134,7 +97,7 @@ func (a *Agent) LoadCameras(ctx context.Context) ([]Camera, error) {
 			a.log.Info("camera", "camera", c.Label, "model", c.Model, "device_key", c.Key, "id", c.ID)
 		}
 		if len(cams) == 0 {
-			a.log.Warn("the Google account has no Nest cameras or doorbells", "devices", len(devices))
+			a.log.Warn("the account has no cameras or doorbells", "provider", a.source.Name())
 		}
 	}
 	return cams, nil
@@ -228,9 +191,9 @@ func (a *Agent) setOnline(online bool, reason error) {
 		return
 	}
 	if online {
-		a.log.Info("Google reachable, sending heartbeats")
+		a.log.Info("camera cloud reachable, sending heartbeats", "provider", a.source.Name())
 	} else {
-		a.log.Warn("Google not reachable, heartbeats stopped", "reason", reason)
+		a.log.Warn("camera cloud not reachable, heartbeats stopped", "provider", a.source.Name(), "reason", reason)
 	}
 }
 
@@ -285,7 +248,7 @@ func (a *Agent) heartbeatLoop(ctx context.Context) {
 
 // skipExisting drops the events the target already has (forwarded by another
 // agent on the same account, or before the checkpoint was lost).
-func (a *Agent) skipExisting(ctx context.Context, cam Camera, pending []nest.Event) []nest.Event {
+func (a *Agent) skipExisting(ctx context.Context, cam Camera, pending []provider.Event) []provider.Event {
 	checker, ok := a.uploader.(upload.Checker)
 	if !ok || len(pending) == 0 {
 		return pending
@@ -337,7 +300,7 @@ func (e *stageError) Unwrap() error { return e.err }
 // forward downloads, remuxes and uploads the events one by one, oldest first.
 // A failed download skips to the next event (retried next round); a failed
 // upload stops the round, as it would fail for every clip alike.
-func (a *Agent) forward(ctx context.Context, cam Camera, pending []nest.Event) error {
+func (a *Agent) forward(ctx context.Context, cam Camera, pending []provider.Event) error {
 	dir := filepath.Join(a.cfg.DataDir, "recordings")
 	if err := os.MkdirAll(dir, 0o750); err != nil {
 		return err
@@ -374,7 +337,7 @@ func (a *Agent) forward(ctx context.Context, cam Camera, pending []nest.Event) e
 // prepare downloads the event's clip and remuxes it into a fragmented,
 // video-only MP4, the format Vault and the Hub player expect. A clip already
 // prepared by an interrupted run is reused.
-func (a *Agent) prepare(ctx context.Context, cam Camera, ev nest.Event, local string, log *slog.Logger) (time.Duration, error) {
+func (a *Agent) prepare(ctx context.Context, cam Camera, ev provider.Event, local string, log *slog.Logger) (time.Duration, error) {
 	if fragmented, err := mp4.IsFragmented(local); err == nil && fragmented {
 		if d, err := mp4.FileDuration(local); err == nil && d > 0 {
 			return d, nil
@@ -388,7 +351,7 @@ func (a *Agent) prepare(ctx context.Context, cam Camera, ev nest.Event, local st
 		log.Info("event longer than DOORBELL_MAX_CLIP, clip cut", "event_duration", ev.Duration, "max", a.cfg.MaxClip)
 	}
 	started := time.Now()
-	size, err := a.source.Download(ctx, cam.ID, ev.Start, end, raw)
+	size, err := a.source.Download(ctx, cam.ID, ev, end, raw)
 	if err != nil {
 		return 0, &stageError{"download", err}
 	}
